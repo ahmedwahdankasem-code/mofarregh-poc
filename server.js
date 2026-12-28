@@ -705,6 +705,10 @@ const server = http.createServer(async (req, res) => {
     // One-shot private file hand-off, used to move a test recording from this
     // agent's sandbox into the browser so it can be sent as a real user.
     // The id is a capability; the file is served once and then dropped.
+    if (url.pathname === '/up' && req.method === 'OPTIONS') {
+      res.writeHead(204, { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Headers': '*', 'Access-Control-Allow-Methods': 'POST' });
+      return res.end();
+    }
     if (url.pathname === '/up' && req.method === 'POST') {
       const chunks = [];
       let size = 0;
@@ -722,7 +726,7 @@ const server = http.createServer(async (req, res) => {
       const id = url.pathname.slice(3);
       const f = state.files[id];
       if (!f) return send(404, { error: 'no such file' });
-      res.writeHead(200, { 'Content-Type': f.type, 'Content-Length': f.buf.length });
+      res.writeHead(200, { 'Content-Type': f.type, 'Content-Length': f.buf.length, 'Access-Control-Allow-Origin': '*' });
       res.end(f.buf);
       note('file_down', { id, bytes: f.buf.length });
       return;
