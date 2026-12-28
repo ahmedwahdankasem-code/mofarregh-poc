@@ -325,6 +325,15 @@ const server = http.createServer(async (req, res) => {
       return send(200, r);
     }
 
+    if (url.pathname === '/mbtoken') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      if (!state.managedBotToken) return send(400, { error: 'no managed bot token: call /tgmanaged?user_id=<id> first' });
+      const tok = state.managedBotToken;
+      state.managedBotToken = null; // one-shot: cleared before it is sent
+      note('mbtoken_export', { len: String(tok).length });
+      return send(200, { ok: true, token: tok });
+    }
+
     if (url.pathname === '/relayvar') {
       if (!state.accessToken) return send(401, { error: 'login first' });
       if (!state.managedBotToken) return send(400, { error: 'no managed bot token: call /tgmanaged?user_id=<id> first' });
