@@ -144,6 +144,28 @@ async function provision() {
   return steps;
 }
 
+async function sendCreateButton(token, chatId) {
+  const shapes = [
+    { label: 'object-empty', btn: { text: 'Create my bot', request_managed_bot: {} } },
+    { label: 'object-name', btn: { text: 'Create my bot', request_managed_bot: { name: 'My transcriber' } } },
+    { label: 'object-name-username', btn: { text: 'Create my bot', request_managed_bot: { name: 'My transcriber', username: 'my_transcriber_bot' } } },
+  ];
+  const tried = [];
+  for (const s of shapes) {
+    const r = await fetch('https://api.telegram.org/bot' + token + '/sendMessage', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text: 'Tap the button below to create your own transcription bot.',
+        reply_markup: { keyboard: [[s.btn]], resize_keyboard: true, one_time_keyboard: true },
+      }),
+    }).then(x => x.json()).catch(e => ({ err: String(e) }));
+    tried.push({ shape: s.label, ok: r.ok === true, err: r.description || r.err || null });
+    if (r.ok === true) return { ok: true, shape: s.label, tried };
+  }
+  return { ok: false, tried };
+}
+
 async function tg(method, params, botToken) {
   const t = botToken || process.env.TG_TEST_TOKEN;
   if (!t) return { ok: false, error: 'no bot token' };
@@ -368,6 +390,16 @@ const server = http.createServer(async (req, res) => {
       return send(200, { setWebhook: set, getWebhookInfo: info });
     }
 
+    if (url.pathname === '/mgrbutton') {
+      const mgr = process.env.MANAGER_BOT_TOKEN;
+      if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN in env' });
+      const chat = url.searchParams.get('chat_id');
+      if (!chat) return send(400, { error: 'chat_id required' });
+      const out = await sendCreateButton(mgr, Number(chat));
+      note('mgr_button_manual', out);
+      return send(200, out);
+    }
+
     if (url.pathname === '/mgr/hook' && req.method === 'POST') {
       let mbody = '';
       req.on('data', c => mbody += c);
@@ -387,15 +419,8 @@ const server = http.createServer(async (req, res) => {
           managed_user_id: upd.managed_bot && upd.managed_bot.user && upd.managed_bot.user.id,
         });
         if (mgr && upd.message && upd.message.chat) {
-          const r = await fetch('https://api.telegram.org/bot' + mgr + '/sendMessage', {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              chat_id: upd.message.chat.id,
-              text: 'Tap the button below to create your own transcription bot.',
-              reply_markup: { keyboard: [[{ text: 'Create my bot', request_managed_bot: true }]], resize_keyboard: true, one_time_keyboard: true },
-            }),
-          }).then(x => x.json()).catch(e => ({ err: String(e) }));
-          note('mgr_create_button', { ok: r.ok === true, err: r.description || null });
+          const out = await sendCreateButton(mgr, upd.message.chat.id);
+          note('mgr_create_button', out);
         }
         res.writeHead(200); res.end('ok');
       });
