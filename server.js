@@ -820,6 +820,18 @@ const server = http.createServer(async (req, res) => {
 
 
 
+
+    if (url.pathname === '/wdelete') {
+      // Remove the trial worker's script entirely. A Durable Object keeps serving the code
+      // and env it started with, so a fresh script is the only way to prove a new deploy
+      // actually took effect on this trial bot.
+      const botId = Number(url.searchParams.get('bot_id'));
+      const name = 'mofarregh-bot-' + botId;
+      const del = await cfDeleteScript(name);
+      note('wdelete', { name, ok: del.ok, status: del.status });
+      return send(200, { name, deleted: del.ok, status: del.status, errors: del.errors || null });
+    }
+
     if (url.pathname === '/wadmin') {
       // Operator read-through to the bot worker's own /admin routes. The admin secret never
       // leaves the server: it is read from the bot's relay variables and added here.
