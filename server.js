@@ -779,7 +779,7 @@ const server = http.createServer(async (req, res) => {
             { type: 'plain_text', name: 'SHARED_KEY', text: 'false' },
             { type: 'durable_object_namespace', name: 'BOT', class_name: 'BotStateV5' },
           ],
-          migrations: { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] },
+          migrations: body.mig === null ? undefined : (body.mig || { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] }),
         };
         const form = new FormData();
         form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
@@ -803,6 +803,38 @@ const server = http.createServer(async (req, res) => {
         return send(200, { deploy: dep, worker_url: url2, webhook: wh });
       });
       return;
+    }
+
+
+    if (url.pathname === '/botdoc') {
+      // Fetch the last document a bot received, via the Bot API, and stream its bytes.
+      // Used to pull the .docx the trial bot produced back into the workspace.
+      const mgr = process.env.MANAGER_BOT_TOKEN || '';
+      if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN' });
+      const want = url.searchParams.get('name') || '';
+      const hookUrl = BASE + '/tg/hook';
+      await fetch('https://api.telegram.org/bot' + mgr + '/deleteWebhook', { method: 'POST' }).catch(() => null);
+      const ups = await fetch('https://api.telegram.org/bot' + mgr + '/getUpdates?limit=100').then(r => r.json()).catch(e => ({ err: String(e) }));
+      const list = (ups && ups.result) || [];
+      let doc = null;
+      for (const u of list) {
+        const d = u.message && u.message.document;
+        if (!d) continue;
+        if (want && !(d.file_name || '').includes(want)) continue;
+        doc = d;
+      }
+      await fetch('https://api.telegram.org/bot' + mgr + '/setWebhook', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: hookUrl, allowed_updates: ['message', 'managed_bot'] }),
+      }).catch(() => null);
+      if (!doc) return send(404, { error: 'no document in updates', count: list.length });
+      const gf = await fetch('https://api.telegram.org/bot' + mgr + '/getFile?file_id=' + encodeURIComponent(doc.file_id)).then(r => r.json()).catch(e => ({ err: String(e) }));
+      if (!gf || !gf.ok) return send(400, { error: 'getFile failed', gf });
+      const bin = await fetch('https://api.telegram.org/file/bot' + mgr + '/' + gf.result.file_path);
+      const buf = Buffer.from(await bin.arrayBuffer());
+      note('botdoc', { name: doc.file_name, bytes: buf.length });
+      res.writeHead(200, { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'Content-Length': buf.length, 'X-File-Name': encodeURIComponent(doc.file_name || '') });
+      return res.end(buf);
     }
 
     if (url.pathname === '/workerprobe') {
