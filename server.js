@@ -97,12 +97,17 @@ async function provision() {
   if (!workspaces.length) return steps;
   const workspaceId = workspaces[0].id;
 
-  // 3. project
-  const name = 'poc-bot-' + Date.now().toString(36);
-  const pc = await gql('mutation($input: ProjectCreateInput!) { projectCreate(input: $input) { id name } }', { input: { name, workspaceId } });
-  push('projectCreate', { ok: pc.ok, body: pc.ok ? pc.data.projectCreate : pc.body });
-  if (!pc.ok) return steps;
-  const projectId = pc.data.projectCreate.id;
+  // 3. project: use an existing project when given, otherwise create one
+  let projectId = global.__overrideProjectId || null;
+  if (projectId) {
+    push('projectCreate', { ok: true, skipped: true, reason: 'using existing project supplied by caller', projectId });
+  } else {
+    const name = 'poc-bot-' + Date.now().toString(36);
+    const pc = await gql('mutation($input: ProjectCreateInput!) { projectCreate(input: $input) { id name } }', { input: { name, workspaceId } });
+    push('projectCreate', { ok: pc.ok, body: pc.ok ? pc.data.projectCreate : pc.body });
+    if (!pc.ok) return steps;
+    projectId = pc.data.projectCreate.id;
+  }
 
   // 4. environments (projectCreate usually makes "production")
   const envq = await gql('query($id: String!) { project(id: $id) { environments { edges { node { id name } } } } }', { id: projectId });
@@ -212,6 +217,7 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/run') {
       if (!state.accessToken) return send(401, { error: 'login first' });
+      global.__overrideProjectId = url.searchParams.get('projectId') || null;
       const steps = await provision();
       state.log.push({ at: new Date().toISOString(), step: 'provision_report', data: steps });
       return send(200, { steps });
