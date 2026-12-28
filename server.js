@@ -334,6 +334,20 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/log') return send(200, state.log);
 
+    if (url.pathname === '/tg/hook' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        let upd = {};
+        try { upd = JSON.parse(body); } catch {}
+        const keys = Object.keys(upd);
+        const kind = upd.managed_bot ? 'managed_bot' : (upd.message ? 'message' : (upd.callback_query ? 'callback_query' : 'other'));
+        note('webhook_received', { kind, update_id: upd.update_id, keys, from: upd.message && upd.message.from && upd.message.from.id });
+        res.writeHead(200); res.end('ok');
+      });
+      return;
+    }
+
     if (url.pathname.startsWith('/tg/')) {
       const method = url.pathname.slice(4);
       if (method === 'setWebhook') {
@@ -351,20 +365,6 @@ const server = http.createServer(async (req, res) => {
       }
       const r = await tg(method, {});
       return send(200, r);
-    }
-
-    if (url.pathname === '/tg/hook' && req.method === 'POST') {
-      let body = '';
-      req.on('data', c => body += c);
-      req.on('end', () => {
-        let upd = {};
-        try { upd = JSON.parse(body); } catch {}
-        const keys = Object.keys(upd);
-        const kind = upd.managed_bot ? 'managed_bot' : (upd.message ? 'message' : (upd.callback_query ? 'callback_query' : 'other'));
-        note('webhook_received', { kind, update_id: upd.update_id, keys, from: upd.message && upd.message.from && upd.message.from.id });
-        res.writeHead(200); res.end('ok');
-      });
-      return;
     }
 
     return send(404, { error: 'not found' });
