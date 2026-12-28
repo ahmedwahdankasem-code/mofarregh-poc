@@ -344,7 +344,9 @@ async function factory(botId, userId, username) {
     const services = pd.ok ? pd.data.project.services.edges.map(e => e.node) : [];
     const envs = pd.ok ? pd.data.project.environments.edges.map(e => e.node) : [];
     environmentId = (envs.find(e => e.name === 'production') || envs[0] || {}).id || null;
-    roomForRelay = services.length < 3;
+    const existingRelay = services.find(x => x.name === 'relay-' + botId);
+    if (existingRelay) rec.reuseRelayId = existingRelay.id;
+    roomForRelay = !!existingRelay || services.length < 3;
     push('fallback_project_state', {
       ok: pd.ok, project: target.name, services: services.map(s => s.name), serviceCount: services.length, roomForRelay,
     });
@@ -379,9 +381,12 @@ async function factory(botId, userId, username) {
   push('template_credentials', { ok: !!(apiId && apiHash) });
 
   if (projectId && environmentId && apiId && apiHash) {
-    const sc = await gql('mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id name } }', {
-      input: { projectId, name: 'relay-' + botId, source: { image: RELAY_IMAGE_DIGEST } },
-    });
+    // Idempotent: a re-run for the same bot reuses its relay instead of failing on the slot count.
+    const sc = rec.reuseRelayId
+      ? { ok: true, data: { serviceCreate: { id: rec.reuseRelayId, name: 'relay-' + botId } } }
+      : await gql('mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id name } }', {
+          input: { projectId, name: 'relay-' + botId, source: { image: RELAY_IMAGE_DIGEST } },
+        });
     push('serviceCreate', { ok: sc.ok, body: sc.ok ? sc.data : sc.body });
     if (sc.ok) {
       const serviceId = sc.data.serviceCreate.id;
