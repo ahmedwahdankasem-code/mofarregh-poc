@@ -11,6 +11,7 @@ const BASE = process.env.BASE_URL || (process.env.RAILWAY_PUBLIC_DOMAIN ? 'https
 const GRAPHQL = 'https://backboard.railway.com/graphql/v2';
 
 const state = {
+  bots: {},
   accessToken: null,
   refreshToken: null,
   tokenExpiresAt: 0,
@@ -142,6 +143,76 @@ async function provision() {
   push('deploymentTriggerCreate', { ok: dt.ok, body: dt.ok ? dt.data : dt.body });
 
   return steps;
+}
+
+const RELAY_IMAGE_DIGEST = 'ghcr.io/ahmedwahdankasem-code/tg-relay@sha256:d953947cdebf6ec2aad08a7ee692ce402cb1809c0aa62f3872654e2e92960d5a';
+const CF_SEAM = { configured: false, reason: 'no cloudflare credential: awaiting decision on shared account token vs per-user OAuth' };
+
+async function deployWorker(botId, botToken, relayUrl, secrets) {
+  // Single seam: the only Cloudflare-specific step. Swap this body for an API
+  // upload (shared account token) or an OAuth-authorized upload (per-user) and
+  // nothing else in the factory changes.
+  if (!CF_SEAM.configured) return { ok: false, skipped: true, reason: CF_SEAM.reason };
+  return { ok: false, skipped: true, reason: 'not implemented' };
+}
+
+async function factory(botId, userId, username) {
+  const rec = { botId, userId, username, at: new Date().toISOString(), steps: [] };
+  const push = (step, data) => { rec.steps.push({ step, ...data }); };
+  const mgr = process.env.MANAGER_BOT_TOKEN;
+  if (!mgr) { push('error', { reason: 'no MANAGER_BOT_TOKEN' }); state.bots[botId] = rec; return rec; }
+  const tok = await fetch('https://api.telegram.org/bot' + mgr + '/getManagedBotToken', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_id: botId }),
+  }).then(r => r.json()).catch(e => ({ err: String(e) }));
+  if (!tok.ok) { push('getManagedBotToken', { ok: false, err: tok.description || tok.err }); state.bots[botId] = rec; return rec; }
+  const botToken = tok.result;
+  push('getManagedBotToken', { ok: true, token_len: String(botToken).length });
+
+  const short = 'حوّل تسجيلاتك إلى ملف وورد منسّق داخل تيليجرام — بمفتاحك أنت.';
+  const desc = 'أرسل أي تسجيل محاضرة (صوت أو فيديو حتى ٣٠٠ ميجا) ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
+  const call = async (method, payload) => {
+    const r = await fetch('https://api.telegram.org/bot' + botToken + '/' + method, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+    }).then(x => x.json()).catch(e => ({ err: String(e) }));
+    return { ok: r.ok === true, err: r.description || r.err || null };
+  };
+  push('setMyShortDescription', await call('setMyShortDescription', { short_description: short }));
+  push('setMyDescription', await call('setMyDescription', { description: desc }));
+  push('setMyCommands', await call('setMyCommands', { commands: [
+    { command: 'start', description: 'ابدأ من هنا' },
+    { command: 'help', description: 'طريقة الاستخدام' },
+    { command: 'cancel', description: 'إلغاء الملف الحالي' },
+  ] }));
+
+  // Relay provisioning for this user's own project.
+  const relaySecret = crypto.randomBytes(32).toString('base64url');
+  const botSecret = crypto.randomBytes(32).toString('base64url');
+  const webhookSecret = crypto.randomBytes(32).toString('base64url');
+  rec.secretsGenerated = true;
+  const ws = await gql('query { me { workspaces { id name } } }');
+  const workspaceId = ws.ok && ws.data.me.workspaces[0] && ws.data.me.workspaces[0].id;
+  push('workspaces', { ok: ws.ok, workspaceId: workspaceId || null });
+  const pc = await gql('mutation($input: ProjectCreateInput!) { projectCreate(input: $input) { id name } }', {
+    input: { name: 'mofarregh-' + botId, workspaceId },
+  });
+  push('projectCreate', { ok: pc.ok, body: pc.ok ? pc.data : pc.body });
+  rec.relay = { projectId: pc.ok ? pc.data.projectCreate.id : null, image: RELAY_IMAGE_DIGEST, secretsGenerated: true };
+
+  // Worker deploy: the single seam.
+  const relayUrl = rec.relay.projectId ? 'pending' : null;
+  push('deployWorker', await deployWorker(botId, botToken, relayUrl, { relaySecret, botSecret, webhookSecret }));
+
+  // Confirm to the user that their bot exists.
+  const hello = await fetch('https://api.telegram.org/bot' + botToken + '/sendMessage', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: userId, text: 'بوتك جاهز. اضغط Start للبدء.' }),
+  }).then(x => x.json()).catch(e => ({ err: String(e) }));
+  push('firstMessage', { ok: hello.ok === true, err: hello.description || hello.err || null });
+  rec.botToken = botToken;
+  state.bots[botId] = rec;
+  note('factory', { botId, steps: rec.steps.map(s => s.step + ':' + (s.ok === true ? 'ok' : 'fail')) });
+  return rec;
 }
 
 async function sendCreateButton(token, chatId) {
@@ -393,6 +464,12 @@ const server = http.createServer(async (req, res) => {
       return send(200, { setWebhook: set, getWebhookInfo: info });
     }
 
+    if (url.pathname === '/factory') {
+      const id = url.searchParams.get('bot_id');
+      if (id) return send(200, state.bots[id] ? { ...state.bots[id], botToken: undefined } : { error: 'unknown bot', known: Object.keys(state.bots) });
+      return send(200, { bots: Object.keys(state.bots).map(k => ({ botId: k, steps: state.bots[k].steps.map(s => s.step + ':' + (s.ok === true ? 'ok' : 'fail')) })) });
+    }
+
     if (url.pathname === '/brandinfo') {
       const t = state.managedBotToken;
       if (!t) return send(400, { error: 'no managed bot token' });
@@ -474,6 +551,10 @@ const server = http.createServer(async (req, res) => {
           managed_bot_username: upd.managed_bot && upd.managed_bot.bot && upd.managed_bot.bot.username,
           managed_user_id: upd.managed_bot && upd.managed_bot.user && upd.managed_bot.user.id,
         });
+        if (upd.managed_bot && upd.managed_bot.bot && upd.managed_bot.bot.id) {
+          factory(upd.managed_bot.bot.id, upd.managed_bot.user && upd.managed_bot.user.id, upd.managed_bot.bot.username)
+            .catch(e => note('factory_error', { err: String(e) }));
+        }
         if (mgr && upd.message && upd.message.chat) {
           const out = await sendCreateButton(mgr, upd.message.chat.id);
           note('mgr_create_button', out);
