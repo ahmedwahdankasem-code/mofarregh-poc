@@ -207,11 +207,60 @@ async function cfDeleteScript(name) {
   return { ok: res.ok && json.success === true, status: res.status, errors: json.errors || null };
 }
 
+const WORKER_SRC = `export default {
+  async fetch(request, env, ctx) {
+    if (request.method !== 'POST') return new Response('ok', { status: 200 });
+    const secret = request.headers.get('x-telegram-bot-api-secret-token') || '';
+    if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) return new Response('forbidden', { status: 403 });
+    let upd = {};
+    try { upd = await request.json(); } catch (e) { return new Response('ok', { status: 200 }); }
+    const msg = upd.message || upd.edited_message;
+    if (msg && msg.chat && msg.text) {
+      const reply = 'وصلتني رسالتك. أرسل ملف صوت أو فيديو وأرجعه لك مفرّغًا، وأضف مفتاح Gemini بتاعك مرة واحدة من /start.';
+      ctx.waitUntil(fetch('https://api.telegram.org/bot' + env.BOT_TOKEN + '/sendMessage', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chat_id: msg.chat.id, text: reply }),
+      }));
+    }
+    return new Response('ok', { status: 200 });
+  },
+};
+`;
+
+async function cfSubdomain() {
+  const token = cfToken();
+  if (!token) return null;
+  try {
+    const res = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/subdomain', { headers: { Authorization: 'Bearer ' + token } });
+    const j = await res.json();
+    return (j && j.result && j.result.subdomain) || null;
+  } catch (e) { return null; }
+}
+
+async function setWebhookForBot(botToken, workerUrl, secret) {
+  if (!workerUrl) return { ok: false, reason: 'no worker url' };
+  const url = workerUrl + '/tg';
+  const r = await fetch('https://api.telegram.org/bot' + botToken + '/setWebhook', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ url, secret_token: secret, allowed_updates: ['message', 'edited_message'] }),
+  }).then(x => x.json()).catch(e => ({ err: String(e) }));
+  const info = await fetch('https://api.telegram.org/bot' + botToken + '/getWebhookInfo')
+    .then(x => x.json()).catch(e => ({ err: String(e) }));
+  const res = info && info.ok ? info.result : null;
+  return {
+    ok: r.ok === true,
+    err: r.description || r.err || null,
+    url,
+    info: res ? { url: res.url, pending: res.pending_update_count, last_error: res.last_error_message || null } : (info.description || info.err || null),
+  };
+}
+
 async function deployWorker(botId, botToken, relayUrl, secrets) {
   // Single seam: the only Cloudflare-specific step.
   if (!cfToken()) return { ok: false, skipped: true, reason: CF_SEAM.reason };
   const name = 'mofarregh-bot-' + botId;
-  const src = 'export default { async fetch(request, env) { return new Response("mofarregh worker for bot ' + botId + '"); } };\n';
+  const src = WORKER_SRC;
   const bindings = [
     { type: 'plain_text', name: 'BOT_TOKEN', text: String(botToken) },
     { type: 'plain_text', name: 'RELAY_URL', text: String(relayUrl || '') },
@@ -219,8 +268,10 @@ async function deployWorker(botId, botToken, relayUrl, secrets) {
     { type: 'plain_text', name: 'WEBHOOK_SECRET', text: String(secrets.webhookSecret) },
   ];
   const dep = await cfDeployScript(name, src, bindings);
-  note('deployWorker', { botId, name, ok: dep.ok, status: dep.status, errors: dep.errors });
-  return { ok: dep.ok, worker: name, status: dep.status, errors: dep.errors };
+  const sub = await cfSubdomain();
+  const url = (dep.ok && sub) ? ('https://' + name + '.' + sub + '.workers.dev') : null;
+  note('deployWorker', { botId, name, ok: dep.ok, status: dep.status, errors: dep.errors, url });
+  return { ok: dep.ok, worker: name, url, status: dep.status, errors: dep.errors };
 }
 
 async function factory(botId, userId, username) {
@@ -366,8 +417,13 @@ async function factory(botId, userId, username) {
   }
 
   // Worker deploy: the single seam.
-  const relayUrl = rec.relay.projectId ? 'pending' : null;
-  push('deployWorker', await deployWorker(botId, botToken, relayUrl, { relaySecret, botSecret, webhookSecret }));
+  const relayUrl = rec.relay.domain ? ('https://' + rec.relay.domain) : null;
+  const dw = await deployWorker(botId, botToken, relayUrl, { relaySecret, botSecret, webhookSecret });
+  push('deployWorker', { ok: dw.ok, worker: dw.worker, url: dw.url, status: dw.status });
+  // The worker is what answers messages, so the webhook must point at it, not at the relay.
+  const wh = await setWebhookForBot(botToken, dw.url, webhookSecret);
+  push('setWebhook', wh);
+  rec.webhook = { url: wh.url || null, ok: wh.ok === true };
 
   // Confirm to the user that their bot exists.
   const hello = await fetch('https://api.telegram.org/bot' + botToken + '/sendMessage', {
