@@ -146,6 +146,9 @@ async function provision() {
 }
 
 const RELAY_IMAGE_DIGEST = 'ghcr.io/ahmedwahdankasem-code/tg-relay@sha256:d953947cdebf6ec2aad08a7ee692ce402cb1809c0aa62f3872654e2e92960d5a';
+const TEMPLATE_PROJECT_ID = '5d8bc537-ecf5-4252-b8f1-c76bfe751f13';
+const TEMPLATE_ENV_ID = '6052c928-8f86-4c5a-96fb-beb5ea38ee40';
+const TEMPLATE_RELAY_SERVICE_ID = '15b57d2a-382c-4ca1-86fb-e33c89ae3a2a';
 const CF_SEAM = { configured: false, reason: 'no cloudflare credential: awaiting decision on shared account token vs per-user OAuth' };
 
 async function deployWorker(botId, botToken, relayUrl, secrets) {
@@ -197,7 +200,103 @@ async function factory(botId, userId, username) {
     input: { name: 'mofarregh-' + botId, workspaceId },
   });
   push('projectCreate', { ok: pc.ok, body: pc.ok ? pc.data : pc.body });
-  rec.relay = { projectId: pc.ok ? pc.data.projectCreate.id : null, image: RELAY_IMAGE_DIGEST, secretsGenerated: true };
+
+  let projectId = pc.ok ? pc.data.projectCreate.id : null;
+  let environmentId = null;
+  let reusedProject = false;
+  let roomForRelay = false;
+
+  if (!projectId) {
+    // Fallback: the user already has a project (or is at the plan cap).
+    // Add the relay as a service inside their existing project, but only if
+    // the plan still has a service slot.
+    const pl = await gql('query($ws: String!) { workspace(id: $ws) { projects { edges { node { id name } } } } }', { ws: workspaceId });
+    const projects = pl.ok ? pl.data.workspace.projects.edges.map(e => e.node) : [];
+    push('fallback_list_projects', { ok: pl.ok, projects: projects.map(p => p.name) });
+    const target = projects[0];
+    if (!target) {
+      push('fallback', { ok: false, reason: 'no project available and none could be created' });
+      rec.relay = { provisioned: false, reason: 'no project' };
+      state.bots[botId] = rec;
+      return rec;
+    }
+    projectId = target.id;
+    reusedProject = true;
+    const pd = await gql('query($id: String!) { project(id: $id) { services { edges { node { id name } } } environments { edges { node { id name } } } } }', { id: projectId });
+    const services = pd.ok ? pd.data.project.services.edges.map(e => e.node) : [];
+    const envs = pd.ok ? pd.data.project.environments.edges.map(e => e.node) : [];
+    environmentId = (envs.find(e => e.name === 'production') || envs[0] || {}).id || null;
+    roomForRelay = services.length < 3;
+    push('fallback_project_state', {
+      ok: pd.ok, project: target.name, services: services.map(s => s.name), serviceCount: services.length, roomForRelay,
+    });
+    if (!roomForRelay) {
+      push('fallback', {
+        ok: false,
+        reason: 'no room: this project already runs ' + services.length + ' services and the free plan allows 3. Ask the user to free a slot or upgrade before we can add the relay.',
+      });
+      rec.relay = { provisioned: false, reason: 'no service slot', projectId };
+      state.bots[botId] = rec;
+      return rec;
+    }
+  } else {
+    const envq = await gql('query($id: String!) { project(id: $id) { environments { edges { node { id name } } } } }', { id: projectId });
+    const envs = envq.ok ? envq.data.project.environments.edges.map(e => e.node) : [];
+    environmentId = (envs.find(e => e.name === 'production') || envs[0] || {}).id || null;
+  }
+
+  push('target', { projectId, environmentId, reusedProject, roomForRelay: pc.ok ? true : roomForRelay });
+  rec.relay = { projectId, environmentId, reusedProject, image: RELAY_IMAGE_DIGEST, secretsGenerated: true, provisioned: false };
+
+  // Platform-level Telegram app credentials are copied server-side from the
+  // template relay service, so they never pass through an agent or a message.
+  let apiId = null, apiHash = null;
+  const tv = await gql('query($projectId: String!, $environmentId: String!, $serviceId: String!) { variables(projectId: $projectId, environmentId: $environmentId, serviceId: $serviceId) }', {
+    projectId: TEMPLATE_PROJECT_ID, environmentId: TEMPLATE_ENV_ID, serviceId: TEMPLATE_RELAY_SERVICE_ID,
+  });
+  if (tv.ok && tv.data && tv.data.variables) {
+    apiId = tv.data.variables.TELEGRAM_API_ID || null;
+    apiHash = tv.data.variables.TELEGRAM_API_HASH || null;
+  }
+  push('template_credentials', { ok: !!(apiId && apiHash) });
+
+  if (projectId && environmentId && apiId && apiHash) {
+    const sc = await gql('mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id name } }', {
+      input: { projectId, name: 'relay-' + botId, source: { image: RELAY_IMAGE_DIGEST } },
+    });
+    push('serviceCreate', { ok: sc.ok, body: sc.ok ? sc.data : sc.body });
+    if (sc.ok) {
+      const serviceId = sc.data.serviceCreate.id;
+      const month = new Date().toISOString().slice(0, 7);
+      const vu = await gql('mutation($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }', {
+        input: {
+          projectId, environmentId, serviceId,
+          variables: {
+            BOT_TOKEN: botToken,
+            TELEGRAM_API_ID: apiId,
+            TELEGRAM_API_HASH: apiHash,
+            RELAY_SECRET: relaySecret,
+            BOT_SECRET: botSecret,
+            WEBHOOK_SECRET: webhookSecret,
+            MONTH_BASELINE_MB: '0',
+            MONTH_BASELINE_MONTH: month,
+            TELEGRAM_WORK_DIR: '/var/lib/telegram-bot-api',
+            LOCAL_BOT_API: 'http://127.0.0.1:8081',
+            RELAY_MAX_BYTES: '314572800',
+          },
+        },
+      });
+      push('variables', { ok: vu.ok });
+      const dom = await gql('mutation($input: ServiceDomainCreateInput!) { serviceDomainCreate(input: $input) { domain } }', {
+        input: { serviceId, environmentId },
+      });
+      const domain = dom.ok ? dom.data.serviceDomainCreate.domain : null;
+      push('serviceDomainCreate', { ok: dom.ok, domain });
+      rec.relay = { projectId, environmentId, serviceId, reusedProject, image: RELAY_IMAGE_DIGEST, provisioned: vu.ok === true, domain };
+    }
+  } else {
+    push('relay_skipped', { reason: !apiId || !apiHash ? 'template credentials unavailable' : 'no project/environment' });
+  }
 
   // Worker deploy: the single seam.
   const relayUrl = rec.relay.projectId ? 'pending' : null;
