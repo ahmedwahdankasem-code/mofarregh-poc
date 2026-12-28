@@ -228,6 +228,24 @@ const WORKER_SRC = `export default {
 };
 `;
 
+async function cfEnableSubdomain(name) {
+  const token = cfToken();
+  if (!token) return { ok: false, reason: 'no token' };
+  try {
+    const res = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/scripts/' + encodeURIComponent(name) + '/subdomain', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ enabled: true, previews_enabled: false }),
+    });
+    const j = await res.json().catch(() => ({}));
+    note('cf_enable_subdomain', { name, ok: res.ok && j.success === true, status: res.status });
+    return { ok: res.ok && j.success === true, status: res.status };
+  } catch (e) {
+    note('cf_enable_subdomain', { name, ok: false, err: String(e) });
+    return { ok: false, err: String(e) };
+  }
+}
+
 async function cfSubdomain() {
   const token = cfToken();
   if (!token) return null;
@@ -268,6 +286,9 @@ async function deployWorker(botId, botToken, relayUrl, secrets) {
     { type: 'plain_text', name: 'WEBHOOK_SECRET', text: String(secrets.webhookSecret) },
   ];
   const dep = await cfDeployScript(name, src, bindings);
+  // Publish the script on its workers.dev route, otherwise the hostname serves
+  // Cloudflare's placeholder page and Telegram's webhook posts never arrive.
+  if (dep.ok) await cfEnableSubdomain(name);
   const sub = await cfSubdomain();
   const url = (dep.ok && sub) ? ('https://' + name + '.' + sub + '.workers.dev') : null;
   note('deployWorker', { botId, name, ok: dep.ok, status: dep.status, errors: dep.errors, url });
