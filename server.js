@@ -262,7 +262,7 @@ async function setWebhookForBot(botToken, workerUrl, secret) {
   const url = workerUrl + '/tg';
   const r = await fetch('https://api.telegram.org/bot' + botToken + '/setWebhook', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, secret_token: secret, allowed_updates: ['message', 'edited_message'] }),
+    body: JSON.stringify({ url, secret_token: secret, allowed_updates: ['message', 'edited_message', 'callback_query'] }),
   }).then(x => x.json()).catch(e => ({ err: String(e) }));
   const info = await fetch('https://api.telegram.org/bot' + botToken + '/getWebhookInfo')
     .then(x => x.json()).catch(e => ({ err: String(e) }));
@@ -779,7 +779,7 @@ const server = http.createServer(async (req, res) => {
             { type: 'plain_text', name: 'SHARED_KEY', text: 'false' },
             { type: 'durable_object_namespace', name: 'BOT', class_name: 'BotStateV5' },
           ],
-          migrations: body.mig === null ? undefined : (body.mig || { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] }),
+          migrations: { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] },
         };
         const form = new FormData();
         form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
