@@ -151,12 +151,59 @@ const TEMPLATE_ENV_ID = '6052c928-8f86-4c5a-96fb-beb5ea38ee40';
 const TEMPLATE_RELAY_SERVICE_ID = '15b57d2a-382c-4ca1-86fb-e33c89ae3a2a';
 const CF_SEAM = { configured: false, reason: 'no cloudflare credential: awaiting decision on shared account token vs per-user OAuth' };
 
+const CF_ACCOUNT_ID = process.env.CF_ACCOUNT_ID || '4fcea3aac9e9ceb13e4506927f2a0457';
+const CF_API = 'https://api.cloudflare.com/client/v4';
+
+function cfToken() { return process.env.CF_API_TOKEN || ''; }
+
+async function cfDeployScript(name, moduleSource, bindings) {
+  const token = cfToken();
+  if (!token) return { ok: false, reason: 'CF_API_TOKEN not set' };
+  const metadata = { main_module: 'worker.js', compatibility_date: '2026-01-01', bindings: bindings || [] };
+  const form = new FormData();
+  form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+  form.append('worker.js', new Blob([moduleSource], { type: 'application/javascript+module' }), 'worker.js');
+  const res = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/scripts/' + encodeURIComponent(name), {
+    method: 'PUT', headers: { Authorization: 'Bearer ' + token }, body: form,
+  });
+  const json = await res.json().catch(() => ({}));
+  return { ok: res.ok && json.success === true, status: res.status, errors: json.errors || null, id: (json.result || {}).id || null };
+}
+
+async function cfReadScript(name) {
+  const token = cfToken();
+  if (!token) return { ok: false, reason: 'CF_API_TOKEN not set' };
+  const res = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/scripts/' + encodeURIComponent(name), {
+    headers: { Authorization: 'Bearer ' + token },
+  });
+  const text = await res.text();
+  return { ok: res.ok, status: res.status, bytes: text.length, hasOurMarker: text.indexOf('factory-deploy-probe') > -1 };
+}
+
+async function cfDeleteScript(name) {
+  const token = cfToken();
+  if (!token) return { ok: false, reason: 'CF_API_TOKEN not set' };
+  const res = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/scripts/' + encodeURIComponent(name), {
+    method: 'DELETE', headers: { Authorization: 'Bearer ' + token },
+  });
+  const json = await res.json().catch(() => ({}));
+  return { ok: res.ok && json.success === true, status: res.status, errors: json.errors || null };
+}
+
 async function deployWorker(botId, botToken, relayUrl, secrets) {
-  // Single seam: the only Cloudflare-specific step. Swap this body for an API
-  // upload (shared account token) or an OAuth-authorized upload (per-user) and
-  // nothing else in the factory changes.
-  if (!CF_SEAM.configured) return { ok: false, skipped: true, reason: CF_SEAM.reason };
-  return { ok: false, skipped: true, reason: 'not implemented' };
+  // Single seam: the only Cloudflare-specific step.
+  if (!cfToken()) return { ok: false, skipped: true, reason: CF_SEAM.reason };
+  const name = 'mofarregh-bot-' + botId;
+  const src = 'export default { async fetch(request, env) { return new Response("mofarregh worker for bot ' + botId + '"); } };\n';
+  const bindings = [
+    { type: 'plain_text', name: 'BOT_TOKEN', text: String(botToken) },
+    { type: 'plain_text', name: 'RELAY_URL', text: String(relayUrl || '') },
+    { type: 'plain_text', name: 'RELAY_SECRET', text: String(secrets.relaySecret) },
+    { type: 'plain_text', name: 'WEBHOOK_SECRET', text: String(secrets.webhookSecret) },
+  ];
+  const dep = await cfDeployScript(name, src, bindings);
+  note('deployWorker', { botId, name, ok: dep.ok, status: dep.status, errors: dep.errors });
+  return { ok: dep.ok, worker: name, status: dep.status, errors: dep.errors };
 }
 
 async function factory(botId, userId, username) {
@@ -561,6 +608,16 @@ const server = http.createServer(async (req, res) => {
       const info = await fetch('https://api.telegram.org/bot' + mgr + '/getWebhookInfo').then(r => r.json()).catch(e => ({ err: String(e) }));
       note('mgr_webhook', { ok: set.ok === true, url: info.result && info.result.url, pending: info.result && info.result.pending_update_count, last_error: info.result && info.result.last_error_message });
       return send(200, { setWebhook: set, getWebhookInfo: info });
+    }
+
+    if (url.pathname === '/workerprobe') {
+      const name = 'factory-deploy-probe';
+      const src = 'export default { async fetch(request) { return new Response("factory-deploy-probe ok"); } };\n';
+      const dep = await cfDeployScript(name, src, []);
+      const read = dep.ok ? await cfReadScript(name) : null;
+      const del = dep.ok ? await cfDeleteScript(name) : null;
+      note('workerprobe', { deploy: dep.ok, status: dep.status, read: read && read.ok, readBytes: read && read.bytes, deleted: del && del.ok });
+      return send(200, { deploy: dep, read, deleted: del });
     }
 
     if (url.pathname === '/factory') {
