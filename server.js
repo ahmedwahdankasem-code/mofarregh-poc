@@ -325,6 +325,19 @@ const server = http.createServer(async (req, res) => {
       return send(200, r);
     }
 
+    if (url.pathname === '/relayvar') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      if (!state.managedBotToken) return send(400, { error: 'no managed bot token: call /tgmanaged?user_id=<id> first' });
+      const PROJECT = '5d8bc537-ecf5-4252-b8f1-c76bfe751f13';
+      const ENVIRONMENT = '6052c928-8f86-4c5a-96fb-beb5ea38ee40';
+      const SERVICE = '15b57d2a-382c-4ca1-86fb-e33c89ae3a2a';
+      const r = await gql('mutation($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }', {
+        input: { projectId: PROJECT, environmentId: ENVIRONMENT, serviceId: SERVICE, variables: { BOT_TOKEN: state.managedBotToken } },
+      });
+      note('relayvar', { ok: r.ok, len: String(state.managedBotToken).length });
+      return send(200, { ok: r.ok, token_len: String(state.managedBotToken).length, body: r.ok ? r.data : r.body });
+    }
+
     if (url.pathname === '/tpl') {
       if (!state.accessToken) return send(401, { error: 'login first' });
       const q = await gql('query { templates(first: 5) { edges { node { id name } } } }');
