@@ -779,7 +779,7 @@ const server = http.createServer(async (req, res) => {
             { type: 'plain_text', name: 'SHARED_KEY', text: 'false' },
             { type: 'durable_object_namespace', name: 'BOT', class_name: 'BotStateV5' },
           ],
-          migrations: { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] },
+          migrations: body.mig === null ? undefined : (body.mig || { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] }),
         };
         const form = new FormData();
         form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
