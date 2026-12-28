@@ -145,11 +145,13 @@ async function provision() {
 }
 
 async function sendCreateButton(token, chatId) {
-  const rid = 'rmb_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+  const rid = Math.floor(Date.now() % 1000000000);
+  const uname = 'my_transcriber_' + Math.floor(Math.random() * 90000 + 10000) + '_bot';
   const shapes = [
     { label: 'rid', btn: { text: 'Create my bot', request_managed_bot: { request_id: rid } } },
     { label: 'rid+name', btn: { text: 'Create my bot', request_managed_bot: { request_id: rid, name: 'My transcriber' } } },
-    { label: 'rid+name+username', btn: { text: 'Create my bot', request_managed_bot: { request_id: rid, name: 'My transcriber', username: 'my_transcriber_' + Math.floor(Math.random() * 9000 + 1000) + '_bot' } } },
+    { label: 'rid+name+username', btn: { text: 'Create my bot', request_managed_bot: { request_id: rid, name: 'My transcriber', username: uname } } },
+    { label: 'rid+username', btn: { text: 'Create my bot', request_managed_bot: { request_id: rid, username: uname } } },
   ];
   const tried = [];
   for (const s of shapes) {
@@ -389,6 +391,29 @@ const server = http.createServer(async (req, res) => {
       const info = await fetch('https://api.telegram.org/bot' + mgr + '/getWebhookInfo').then(r => r.json()).catch(e => ({ err: String(e) }));
       note('mgr_webhook', { ok: set.ok === true, url: info.result && info.result.url, pending: info.result && info.result.pending_update_count, last_error: info.result && info.result.last_error_message });
       return send(200, { setWebhook: set, getWebhookInfo: info });
+    }
+
+    if (url.pathname === '/brand') {
+      const t = state.managedBotToken;
+      if (!t) return send(400, { error: 'no managed bot token: call /tgmanaged?user_id=<id> first' });
+      const call = async (method, payload) => {
+        const r = await fetch('https://api.telegram.org/bot' + t + '/' + method, {
+          method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
+        }).then(x => x.json()).catch(e => ({ err: String(e) }));
+        return { method, ok: r.ok === true, err: r.description || r.err || null };
+      };
+      const short = 'حوّل تسجيلاتك إلى ملف وورد منسّق داخل تيليجرام — بمفتاحك أنت.';
+      const desc = 'أرسل أي تسجيل محاضرة (صوت أو فيديو حتى ٣٠٠ ميجا) ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
+      const out = [];
+      out.push(await call('setMyShortDescription', { short_description: short }));
+      out.push(await call('setMyDescription', { description: desc }));
+      out.push(await call('setMyCommands', { commands: [
+        { command: 'start', description: 'ابدأ من هنا' },
+        { command: 'help', description: 'طريقة الاستخدام' },
+        { command: 'cancel', description: 'إلغاء الملف الحالي' },
+      ] }));
+      note('brand', { results: out });
+      return send(200, { results: out });
     }
 
     if (url.pathname === '/mgrbutton') {
