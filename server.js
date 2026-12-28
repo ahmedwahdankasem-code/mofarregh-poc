@@ -137,7 +137,7 @@ async function provision() {
 
   // 8. trigger a deploy of the new service
   const dt = await gql('mutation($input: DeploymentTriggerCreateInput!) { deploymentTriggerCreate(input: $input) { id } }', {
-    input: { projectId, environmentId, serviceId, branch: '', repository: '' },
+    input: { projectId, environmentId, serviceId, branch: 'main', repository: 'ahmedwahdankasem-code/mofarregh-poc', provider: 'github' },
   });
   push('deploymentTriggerCreate', { ok: dt.ok, body: dt.ok ? dt.data : dt.body });
 
@@ -221,6 +221,115 @@ const server = http.createServer(async (req, res) => {
       const steps = await provision();
       state.log.push({ at: new Date().toISOString(), step: 'provision_report', data: steps });
       return send(200, { steps });
+    }
+
+    if (url.pathname === '/deploy') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      const projectId = url.searchParams.get('projectId');
+      const environmentId = url.searchParams.get('environmentId');
+      const serviceId = url.searchParams.get('serviceId');
+      const repo = url.searchParams.get('repo') || 'ahmedwahdankasem-code/mofarregh-poc';
+      const branch = url.searchParams.get('branch') || 'main';
+      const dt = await gql('mutation($input: DeploymentTriggerCreateInput!) { deploymentTriggerCreate(input: $input) { id } }', {
+        input: { projectId, environmentId, serviceId, branch, repository: repo, provider: 'github' },
+      });
+      const rd = await gql('mutation($environmentId: String!, $serviceId: String!) { serviceInstanceRedeploy(environmentId: $environmentId, serviceId: $serviceId) }', { environmentId, serviceId });
+      const q = await gql('query($id: String!) { deployments(first: 3, input: { projectId: $id }) { edges { node { id status createdAt } } } }', { id: projectId });
+      note('deploy', { trigger: dt.ok, redeploy: rd.ok });
+      return send(200, { deploymentTriggerCreate: dt.ok ? dt.data : dt.body, serviceInstanceRedeploy: rd.ok ? rd.data : rd.body, recentDeployments: q.ok ? q.data : q.body });
+    }
+
+    if (url.pathname === '/tplcreate') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      const projectId = url.searchParams.get('projectId');
+      const name = url.searchParams.get('name') || 'Mofarregh bot template';
+      const tries = [
+        { field: 'templateCreate', q: 'mutation($input: TemplateCreateInput!) { templateCreate(input: $input) { id name } }', input: { projectId, name, description: 'One-click personal transcription bot (PoC)', isPrivate: false } },
+        { field: 'template', q: 'mutation($input: TemplateCreateInput!) { template(input: $input) { id name } }', input: { projectId, name, description: 'One-click personal transcription bot (PoC)', isPrivate: false } },
+      ];
+      const out = [];
+      for (const t of tries) {
+        const r = await gql(t.q, { input: t.input });
+        out.push({ mutation: t.field, ok: r.ok, body: r.ok ? r.data : r.body });
+        if (r.ok) break;
+      }
+      note('tplcreate', out);
+      return send(200, out);
+    }
+
+    if (url.pathname === '/tpldeploy') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      const templateId = url.searchParams.get('templateId');
+      const workspaceId = url.searchParams.get('workspaceId');
+      const projectId = url.searchParams.get('projectId') || null;
+      const q = 'mutation($input: TemplateDeployV2Input!) { templateDeployV2(input: $input) { projectId workflowId } }';
+      const variants = [
+        { templateId, workspaceId, projectId, variables: {} },
+        { templateId, workspaceId, variables: {} },
+      ];
+      const out = [];
+      for (const v of variants) {
+        const r = await gql(q, { input: v });
+        out.push({ input: Object.keys(v), ok: r.ok, body: r.ok ? r.data : r.body });
+        if (r.ok) break;
+      }
+      note('tpldeploy', out);
+      return send(200, out);
+    }
+
+    if (url.pathname === '/tgsettings') {
+      const mgr = process.env.MANAGER_BOT_TOKEN;
+      if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN in env' });
+      const before = await fetch('https://api.telegram.org/bot' + mgr + '/getMe').then(r => r.json()).catch(e => ({ err: String(e) }));
+      const set = await fetch('https://api.telegram.org/bot' + mgr + '/setMySettings', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ can_manage_bots: true }),
+      }).then(r => r.json()).catch(e => ({ err: String(e) }));
+      const after = await fetch('https://api.telegram.org/bot' + mgr + '/getMe').then(r => r.json()).catch(e => ({ err: String(e) }));
+      note('tg_settings', { ok: set.ok === true, bot: after.result && after.result.username });
+      return send(200, {
+        getMe_before: { ok: before.ok, username: before.result && before.result.username, can_manage_bots: before.result && before.result.can_manage_bots },
+        setMySettings: set,
+        getMe_after: { ok: after.ok, username: after.result && after.result.username, can_manage_bots: after.result && after.result.can_manage_bots },
+        newbot_link: after.result ? 'https://t.me/newbot/' + after.result.username + '/TestTranscriberBot?name=Test+Transcriber' : null,
+        webhook_target: BASE + '/tg/hook',
+      });
+    }
+
+    if (url.pathname === '/tgwebhook') {
+      const mgr = process.env.MANAGER_BOT_TOKEN;
+      if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN in env' });
+      const set = await fetch('https://api.telegram.org/bot' + mgr + '/setWebhook', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: BASE + '/tg/hook', allowed_updates: ['message', 'managed_bot'] }),
+      }).then(r => r.json()).catch(e => ({ err: String(e) }));
+      const info = await fetch('https://api.telegram.org/bot' + mgr + '/getWebhookInfo').then(r => r.json()).catch(e => ({ err: String(e) }));
+      note('tg_webhook', { ok: set.ok === true });
+      return send(200, { setWebhook: set, getWebhookInfo: info });
+    }
+
+    if (url.pathname === '/tgmanaged') {
+      const mgr = process.env.MANAGER_BOT_TOKEN;
+      if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN in env' });
+      const uid = url.searchParams.get('user_id');
+      const r = await fetch('https://api.telegram.org/bot' + mgr + '/getManagedBotToken', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ user_id: Number(uid) }),
+      }).then(x => x.json()).catch(e => ({ err: String(e) }));
+      if (r && r.ok) {
+        state.managedBotToken = r.result;
+        note('managed_token', { ok: true, user_id: Number(uid), len: String(r.result).length });
+        return send(200, { ok: true, token_len: String(r.result).length });
+      }
+      note('managed_token', { ok: false, body: r });
+      return send(200, r);
+    }
+
+    if (url.pathname === '/tpl') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      const q = await gql('query { templates(first: 5) { edges { node { id name } } } }');
+      const q2 = await gql('query { me { workspaces { id name team { id } } } }');
+      return send(200, { templates: q.ok ? q.data : q.body, me: q2.ok ? q2.data : q2.body });
     }
 
     if (url.pathname === '/log') return send(200, state.log);
