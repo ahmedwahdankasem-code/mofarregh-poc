@@ -1,0 +1,330 @@
+// Mofarregh one-click provisioning PoC — single-file harness.
+// Purpose: prove Railway OAuth (code + refresh), GraphQL provisioning
+// (project/service/variables/domain/deploy), and Telegram webhook plumbing,
+// all server-side with no manual dashboard steps.
+const http = require('http');
+const crypto = require('crypto');
+
+const CID = process.env.RAILWAY_CLIENT_ID || '';
+const CSEC = process.env.RAILWAY_CLIENT_SECRET || '';
+const BASE = process.env.BASE_URL || (process.env.RAILWAY_PUBLIC_DOMAIN ? 'https://' + process.env.RAILWAY_PUBLIC_DOMAIN : 'http://localhost:3000');
+const GRAPHQL = 'https://backboard.railway.com/graphql/v2';
+
+const state = {
+  accessToken: null,
+  refreshToken: null,
+  tokenExpiresAt: 0,
+  oauthState: null,
+  log: [],
+};
+
+function note(step, data) {
+  state.log.push({ at: new Date().toISOString(), step, data });
+  console.log(step, JSON.stringify(data));
+}
+
+async function gql(query, variables, token) {
+  const res = await fetch(GRAPHQL, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: 'Bearer ' + (token || state.accessToken),
+    },
+    body: JSON.stringify({ query, variables: variables || {} }),
+  });
+  const text = await res.text();
+  let json;
+  try { json = JSON.parse(text); } catch { json = { raw: text }; }
+  if (!res.ok || json.errors) {
+    return { ok: false, status: res.status, body: json };
+  }
+  return { ok: true, data: json.data };
+}
+
+async function exchangeCode(code) {
+  const body = new URLSearchParams({
+    grant_type: 'authorization_code',
+    code,
+    redirect_uri: BASE + '/callback',
+  });
+  const res = await fetch('https://backboard.railway.com/oauth/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Authorization: 'Basic ' + Buffer.from(CID + ':' + CSEC).toString('base64'),
+    },
+    body: body.toString(),
+  });
+  return { status: res.status, json: await res.json().catch(() => ({})) };
+}
+
+async function refresh() {
+  if (!state.refreshToken) return { ok: false, error: 'no refresh token' };
+  const body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: state.refreshToken });
+  const res = await fetch('https://backboard.railway.com/oauth/token', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Authorization: 'Basic ' + Buffer.from(CID + ':' + CSEC).toString('base64'),
+    },
+    body: body.toString(),
+  });
+  const j = await res.json().catch(() => ({}));
+  if (j.access_token) {
+    state.accessToken = j.access_token;
+    if (j.refresh_token) state.refreshToken = j.refresh_token;
+    state.tokenExpiresAt = Date.now() + (j.expires_in || 3600) * 1000;
+    return { ok: true, expires_in: j.expires_in, has_refresh: !!j.refresh_token };
+  }
+  return { ok: false, status: res.status, body: j };
+}
+
+async function provision() {
+  const steps = [];
+  const push = (name, r) => { steps.push({ step: name, ...r }); return r; };
+
+  // 1. identity
+  const me = await fetch('https://backboard.railway.com/oauth/me', {
+    headers: { Authorization: 'Bearer ' + state.accessToken },
+  }).then(r => r.json().catch(() => ({})));
+  push('oauth_me', { ok: !!me.sub, sub: me.sub, email: me.email });
+
+  // 2. workspaces visible to this token
+  const ws = await gql('query { me { workspaces { id name } } }');
+  push('workspaces', { ok: ws.ok, body: ws.ok ? ws.data : ws.body });
+  if (!ws.ok) return steps;
+  const workspaces = ws.data.me.workspaces || [];
+  if (!workspaces.length) return steps;
+  const workspaceId = workspaces[0].id;
+
+  // 3. project: use an existing project when given, otherwise create one
+  let projectId = global.__overrideProjectId || null;
+  if (projectId) {
+    push('projectCreate', { ok: true, skipped: true, reason: 'using existing project supplied by caller', projectId });
+  } else {
+    const name = 'poc-bot-' + Date.now().toString(36);
+    const pc = await gql('mutation($input: ProjectCreateInput!) { projectCreate(input: $input) { id name } }', { input: { name, workspaceId } });
+    push('projectCreate', { ok: pc.ok, body: pc.ok ? pc.data.projectCreate : pc.body });
+    if (!pc.ok) return steps;
+    projectId = pc.data.projectCreate.id;
+  }
+
+  // 4. environments (projectCreate usually makes "production")
+  const envq = await gql('query($id: String!) { project(id: $id) { environments { edges { node { id name } } } } }', { id: projectId });
+  push('environments', { ok: envq.ok, body: envq.ok ? envq.data : envq.body });
+  const envEdges = envq.ok ? envq.data.project.environments.edges : [];
+  const environmentId = envEdges.length ? envEdges[0].node.id : null;
+
+  // 5. service from a public image (no GitHub needed)
+  const sc = await gql('mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id name } }', {
+    input: { projectId, name: 'bot-worker', source: { image: 'ealen/echo-server:latest' } },
+  });
+  push('serviceCreate', { ok: sc.ok, body: sc.ok ? sc.data.serviceCreate : sc.body });
+  if (!sc.ok) return steps;
+  const serviceId = sc.data.serviceCreate.id;
+
+  // 6. variables
+  const vc = await gql('mutation($input: VariableCollectionUpsertInput!) { variableCollectionUpsert(input: $input) }', {
+    input: { projectId, environmentId, serviceId, variables: { BOT_TOKEN: 'poc-placeholder', GEMINI_API_KEY: 'poc-placeholder', OWNER_RAILWAY_SUB: me.sub || '' } },
+  });
+  push('variableCollectionUpsert', { ok: vc.ok, body: vc.ok ? vc.data : vc.body });
+
+  // 7. public domain
+  const dc = await gql('mutation($input: ServiceDomainCreateInput!) { serviceDomainCreate(input: $input) { id domain } }', {
+    input: { serviceId, environmentId },
+  });
+  push('serviceDomainCreate', { ok: dc.ok, body: dc.ok ? dc.data.serviceDomainCreate : dc.body });
+
+  // 8. trigger a deploy of the new service
+  const dt = await gql('mutation($input: DeploymentTriggerCreateInput!) { deploymentTriggerCreate(input: $input) { id } }', {
+    input: { projectId, environmentId, serviceId, branch: 'main', repository: 'ahmedwahdankasem-code/mofarregh-poc', provider: 'github' },
+  });
+  push('deploymentTriggerCreate', { ok: dt.ok, body: dt.ok ? dt.data : dt.body });
+
+  return steps;
+}
+
+async function tg(method, params, botToken) {
+  const t = botToken || process.env.TG_TEST_TOKEN;
+  if (!t) return { ok: false, error: 'no bot token' };
+  const res = await fetch('https://api.telegram.org/bot' + t + '/' + method, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params || {}),
+  });
+  const j = await res.json().catch(() => ({}));
+  // never echo the token back
+  return j;
+}
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, BASE);
+  const send = (code, obj, type) => {
+    res.writeHead(code, { 'Content-Type': type || 'application/json; charset=utf-8' });
+    res.end(typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2));
+  };
+
+  try {
+    if (url.pathname === '/') {
+      const html = `<!doctype html><html><head><meta charset="utf-8"><title>Mofarregh PoC</title>
+<style>body{font-family:system-ui;margin:40px;max-width:760px}code{background:#eee;padding:2px 4px}a.btn{display:inline-block;padding:12px 18px;background:#5b21b6;color:#fff;border-radius:8px;text-decoration:none}</style></head>
+<body><h1>Mofarregh one-click bot PoC</h1>
+<p>Step 1: <a class="btn" href="/login">Login with Railway</a></p>
+<p>Step 2: <a href="/run">Run provisioning</a> (after login)</p>
+<p>Telegram checks: <a href="/tg/getMe">getMe</a> · <a href="/tg/getWebhookInfo">getWebhookInfo</a> · <a href="/tg/setWebhook">setWebhook to this host</a> · <a href="/tg/getManagedBotToken">managed-bot token</a></p>
+<p>Auth state: <code>${state.accessToken ? 'token present' : 'no token'}</code> · refresh: <code>${state.refreshToken ? 'yes' : 'no'}</code></p>
+<p><a href="/log">full log</a></p></body></html>`;
+      return send(200, html, 'text/html; charset=utf-8');
+    }
+
+    if (url.pathname === '/login') {
+      state.oauthState = crypto.randomBytes(12).toString('hex');
+      const p = new URLSearchParams({
+        response_type: 'code',
+        client_id: CID,
+        redirect_uri: BASE + '/callback',
+        scope: 'openid email profile workspace:member project:member offline_access',
+        state: state.oauthState,
+        prompt: 'consent',
+      });
+      res.writeHead(302, { Location: 'https://backboard.railway.com/oauth/auth?' + p.toString() });
+      return res.end();
+    }
+
+    if (url.pathname === '/callback') {
+      const code = url.searchParams.get('code');
+      const err = url.searchParams.get('error');
+      if (err) { note('callback_error', { error: err, desc: url.searchParams.get('error_description') }); return send(400, { error: err }); }
+      if (!code) return send(400, { error: 'no code' });
+      const r = await exchangeCode(code);
+      if (r.json.access_token) {
+        state.accessToken = r.json.access_token;
+        state.refreshToken = r.json.refresh_token || null;
+        state.tokenExpiresAt = Date.now() + (r.json.expires_in || 3600) * 1000;
+        note('token_exchange', { ok: true, scope: r.json.scope, expires_in: r.json.expires_in, has_refresh: !!r.json.refresh_token });
+        res.writeHead(302, { Location: '/run' });
+        return res.end();
+      }
+      note('token_exchange', { ok: false, status: r.status, body: r.json });
+      return send(400, { status: r.status, body: r.json });
+    }
+
+    if (url.pathname === '/refresh') {
+      const r = await refresh();
+      note('refresh', r);
+      return send(r.ok ? 200 : 400, r);
+    }
+
+    if (url.pathname === '/run') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      global.__overrideProjectId = url.searchParams.get('projectId') || null;
+      const steps = await provision();
+      state.log.push({ at: new Date().toISOString(), step: 'provision_report', data: steps });
+      return send(200, { steps });
+    }
+
+    if (url.pathname === '/deploy') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      const projectId = url.searchParams.get('projectId');
+      const environmentId = url.searchParams.get('environmentId');
+      const serviceId = url.searchParams.get('serviceId');
+      const repo = url.searchParams.get('repo') || 'ahmedwahdankasem-code/mofarregh-poc';
+      const branch = url.searchParams.get('branch') || 'main';
+      const dt = await gql('mutation($input: DeploymentTriggerCreateInput!) { deploymentTriggerCreate(input: $input) { id } }', {
+        input: { projectId, environmentId, serviceId, branch, repository: repo, provider: 'github' },
+      });
+      const rd = await gql('mutation($environmentId: String!, $serviceId: String!) { serviceInstanceRedeploy(environmentId: $environmentId, serviceId: $serviceId) }', { environmentId, serviceId });
+      const q = await gql('query($id: String!) { deployments(first: 3, input: { projectId: $id }) { edges { node { id status createdAt } } } }', { id: projectId });
+      note('deploy', { trigger: dt.ok, redeploy: rd.ok });
+      return send(200, { deploymentTriggerCreate: dt.ok ? dt.data : dt.body, serviceInstanceRedeploy: rd.ok ? rd.data : rd.body, recentDeployments: q.ok ? q.data : q.body });
+    }
+
+    if (url.pathname === '/tplcreate') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      const projectId = url.searchParams.get('projectId');
+      const name = url.searchParams.get('name') || 'Mofarregh bot template';
+      const tries = [
+        { field: 'templateCreate', q: 'mutation($input: TemplateCreateInput!) { templateCreate(input: $input) { id name } }', input: { projectId, name, description: 'One-click personal transcription bot (PoC)', isPrivate: false } },
+        { field: 'template', q: 'mutation($input: TemplateCreateInput!) { template(input: $input) { id name } }', input: { projectId, name, description: 'One-click personal transcription bot (PoC)', isPrivate: false } },
+      ];
+      const out = [];
+      for (const t of tries) {
+        const r = await gql(t.q, { input: t.input });
+        out.push({ mutation: t.field, ok: r.ok, body: r.ok ? r.data : r.body });
+        if (r.ok) break;
+      }
+      note('tplcreate', out);
+      return send(200, out);
+    }
+
+    if (url.pathname === '/tpldeploy') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      const templateId = url.searchParams.get('templateId');
+      const workspaceId = url.searchParams.get('workspaceId');
+      const projectId = url.searchParams.get('projectId') || null;
+      const q = 'mutation($input: TemplateDeployV2Input!) { templateDeployV2(input: $input) { projectId workflowId } }';
+      const variants = [
+        { templateId, workspaceId, projectId, variables: {} },
+        { templateId, workspaceId, variables: {} },
+      ];
+      const out = [];
+      for (const v of variants) {
+        const r = await gql(q, { input: v });
+        out.push({ input: Object.keys(v), ok: r.ok, body: r.ok ? r.data : r.body });
+        if (r.ok) break;
+      }
+      note('tpldeploy', out);
+      return send(200, out);
+    }
+
+    if (url.pathname === '/tpl') {
+      if (!state.accessToken) return send(401, { error: 'login first' });
+      const q = await gql('query { templates(first: 5) { edges { node { id name } } } }');
+      const q2 = await gql('query { me { workspaces { id name team { id } } } }');
+      return send(200, { templates: q.ok ? q.data : q.body, me: q2.ok ? q2.data : q2.body });
+    }
+
+    if (url.pathname === '/log') return send(200, state.log);
+
+    if (url.pathname.startsWith('/tg/')) {
+      const method = url.pathname.slice(4);
+      if (method === 'setWebhook') {
+        const r = await tg('setWebhook', { url: BASE + '/tg/hook', allowed_updates: ['message', 'managed_bot'] });
+        note('tg_setWebhook', r);
+        return send(200, r);
+      }
+      if (method === 'getManagedBotToken') {
+        const uid = Number(url.searchParams.get('user_id'));
+        const r = await tg('getManagedBotToken', { user_id: uid });
+        // store but never print the token
+        if (r && r.ok) { state.managedBotToken = r.result; note('managed_bot_token', { ok: true, user_id: uid, token_len: String(r.result).length }); return send(200, { ok: true, token_len: String(r.result).length }); }
+        note('managed_bot_token', { ok: false, body: r });
+        return send(200, r);
+      }
+      const r = await tg(method, {});
+      return send(200, r);
+    }
+
+    if (url.pathname === '/tg/hook' && req.method === 'POST') {
+      let body = '';
+      req.on('data', c => body += c);
+      req.on('end', () => {
+        let upd = {};
+        try { upd = JSON.parse(body); } catch {}
+        const keys = Object.keys(upd);
+        const kind = upd.managed_bot ? 'managed_bot' : (upd.message ? 'message' : (upd.callback_query ? 'callback_query' : 'other'));
+        note('webhook_received', { kind, update_id: upd.update_id, keys, from: upd.message && upd.message.from && upd.message.from.id });
+        res.writeHead(200); res.end('ok');
+      });
+      return;
+    }
+
+    return send(404, { error: 'not found' });
+  } catch (e) {
+    note('error', { message: String(e && e.message || e) });
+    return send(500, { error: String(e && e.message || e) });
+  }
+});
+
+const port = process.env.PORT || 3000;
+server.listen(port, () => console.log('listening on', port, 'base', BASE));
