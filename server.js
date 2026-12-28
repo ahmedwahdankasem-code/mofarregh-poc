@@ -18,6 +18,8 @@ const state = {
   oauthState: null,
   log: [],
 };
+// Survive redeploys: the refresh token is kept in this service's own variables.
+if (process.env.RAILWAY_REFRESH_TOKEN) state.refreshToken = process.env.RAILWAY_REFRESH_TOKEN;
 
 function note(step, data) {
   state.log.push({ at: new Date().toISOString(), step, data });
@@ -73,11 +75,26 @@ async function refresh() {
   const j = await res.json().catch(() => ({}));
   if (j.access_token) {
     state.accessToken = j.access_token;
-    if (j.refresh_token) state.refreshToken = j.refresh_token;
+    if (j.refresh_token) { state.refreshToken = j.refresh_token; await persistRefresh(j.refresh_token); }
     state.tokenExpiresAt = Date.now() + (j.expires_in || 3600) * 1000;
     return { ok: true, expires_in: j.expires_in, has_refresh: !!j.refresh_token };
   }
   return { ok: false, status: res.status, body: j };
+}
+
+async function persistRefresh(tok) {
+  if (!tok) return { ok: false, reason: 'no token' };
+  const r = await gql('mutation($input: VariableUpsertInput!) { variableUpsert(input: $input) }', {
+    input: {
+      projectId: process.env.RAILWAY_PROJECT_ID,
+      environmentId: process.env.RAILWAY_ENVIRONMENT_ID,
+      serviceId: process.env.RAILWAY_SERVICE_ID,
+      name: 'RAILWAY_REFRESH_TOKEN',
+      value: tok,
+    },
+  });
+  note('persist_refresh', { ok: r.ok });
+  return r;
 }
 
 async function provision() {
@@ -257,12 +274,15 @@ async function factory(botId, userId, username) {
     // Fallback: the user already has a project (or is at the plan cap).
     // Add the relay as a service inside their existing project, but only if
     // the plan still has a service slot.
-    const pl = await gql('query($ws: String!) { workspace(id: $ws) { projects { edges { node { id name } } } } }', { ws: workspaceId });
+    const pl = await gql('query($ws: String!) { workspace(workspaceId: $ws) { projects { edges { node { id name } } } } }', { ws: workspaceId });
     const projects = pl.ok ? pl.data.workspace.projects.edges.map(e => e.node) : [];
     push('fallback_list_projects', { ok: pl.ok, projects: projects.map(p => p.name) });
-    const target = projects[0];
+    // Only ever provision into this harness's own project. Never pick another
+    // project on the account by position.
+    const ownProjectId = process.env.RAILWAY_PROJECT_ID || null;
+    const target = projects.find(p => p.id === ownProjectId) || null;
     if (!target) {
-      push('fallback', { ok: false, reason: 'no project available and none could be created' });
+      push('fallback', { ok: false, reason: 'harness project not in this workspace list', ownProjectId, seen: projects.map(p => p.name) });
       rec.relay = { provisioned: false, reason: 'no project' };
       state.bots[botId] = rec;
       return rec;
@@ -442,6 +462,7 @@ const server = http.createServer(async (req, res) => {
       if (r.json.access_token) {
         state.accessToken = r.json.access_token;
         state.refreshToken = r.json.refresh_token || null;
+        await persistRefresh(state.refreshToken);
         state.tokenExpiresAt = Date.now() + (r.json.expires_in || 3600) * 1000;
         note('token_exchange', { ok: true, scope: r.json.scope, expires_in: r.json.expires_in, has_refresh: !!r.json.refresh_token });
         res.writeHead(302, { Location: '/run' });
