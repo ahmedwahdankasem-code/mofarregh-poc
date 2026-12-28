@@ -814,6 +814,7 @@ const server = http.createServer(async (req, res) => {
       const want = url.searchParams.get('name') || '';
       const hookUrl = BASE + '/tg/hook';
       await fetch('https://api.telegram.org/bot' + mgr + '/deleteWebhook', { method: 'POST' }).catch(() => null);
+      if (url.searchParams.get('hold') === '1') return send(200, { ok: true, held: true });
       const ups = await fetch('https://api.telegram.org/bot' + mgr + '/getUpdates?limit=100').then(r => r.json()).catch(e => ({ err: String(e) }));
       const list = (ups && ups.result) || [];
       let doc = null;
