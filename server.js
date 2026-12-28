@@ -16,6 +16,7 @@ const state = {
   refreshToken: null,
   tokenExpiresAt: 0,
   oauthState: null,
+  files: {},
   log: [],
 };
 // Survive redeploys: the refresh token is kept in this service's own variables.
@@ -701,6 +702,32 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/log') return send(200, state.log);
 
+    // One-shot private file hand-off, used to move a test recording from this
+    // agent's sandbox into the browser so it can be sent as a real user.
+    // The id is a capability; the file is served once and then dropped.
+    if (url.pathname === '/up' && req.method === 'POST') {
+      const chunks = [];
+      let size = 0;
+      req.on('data', c => { size += c.length; if (size <= 220 * 1024 * 1024) chunks.push(c); });
+      req.on('end', () => {
+        const buf = Buffer.concat(chunks);
+        const id = crypto.randomBytes(16).toString('hex');
+        state.files[id] = { buf, name: url.searchParams.get('name') || 'audio.mp3', type: url.searchParams.get('type') || 'audio/mpeg', at: Date.now() };
+        note('file_up', { id, bytes: buf.length });
+        send(200, { ok: true, id, bytes: buf.length });
+      });
+      return;
+    }
+    if (url.pathname.startsWith('/f/')) {
+      const id = url.pathname.slice(3);
+      const f = state.files[id];
+      if (!f) return send(404, { error: 'no such file' });
+      res.writeHead(200, { 'Content-Type': f.type, 'Content-Length': f.buf.length });
+      res.end(f.buf);
+      note('file_down', { id, bytes: f.buf.length });
+      return;
+    }
+
     if (url.pathname === '/mgrwebhook') {
       const mgr = process.env.MANAGER_BOT_TOKEN;
       if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN in env' });
@@ -711,6 +738,67 @@ const server = http.createServer(async (req, res) => {
       const info = await fetch('https://api.telegram.org/bot' + mgr + '/getWebhookInfo').then(r => r.json()).catch(e => ({ err: String(e) }));
       note('mgr_webhook', { ok: set.ok === true, url: info.result && info.result.url, pending: info.result && info.result.pending_update_count, last_error: info.result && info.result.last_error_message });
       return send(200, { setWebhook: set, getWebhookInfo: info });
+    }
+
+    if (url.pathname === '/deployreal' && req.method === 'POST') {
+      // Deploy the real multi-module worker for one bot, with its Durable Object
+      // binding and migration, then point the bot's webhook at it.
+      const botId = Number(url.searchParams.get('bot_id'));
+      let raw = '';
+      req.on('data', c => { raw += c; });
+      req.on('end', async () => {
+        let body = {};
+        try { body = JSON.parse(raw); } catch (e) { return send(400, { error: 'bad json' }); }
+        const files = body.files || {};
+        const paths = Object.keys(files);
+        if (!paths.length) return send(400, { error: 'no files' });
+        // bindings come from the relay service that belongs to this same bot
+        const projectId = process.env.RAILWAY_PROJECT_ID;
+        const environmentId = process.env.RAILWAY_ENVIRONMENT_ID;
+        const pl = await gql('query($id: String!) { project(id: $id) { services { edges { node { id name } } } } }', { id: projectId });
+        const services = pl.ok ? pl.data.project.services.edges.map(e => e.node) : [];
+        const relay = services.find(x => x.name === 'relay-' + botId);
+        if (!relay) return send(400, { error: 'no relay service for bot', botId, services: services.map(x => x.name) });
+        const vr = await gql('query($p: String!, $e: String!, $s: String!) { variables(projectId: $p, environmentId: $e, serviceId: $s) }', { p: projectId, e: environmentId, s: relay.id });
+        const v = (vr.ok && vr.data.variables) || {};
+        const domain = v.RAILWAY_PUBLIC_DOMAIN || null;
+        const name = 'mofarregh-bot-' + botId;
+        const metadata = {
+          main_module: 'src/worker.js',
+          compatibility_date: '2026-12-01',
+          bindings: [
+            { type: 'plain_text', name: 'BOT_TOKEN', text: String(v.BOT_TOKEN || '') },
+            { type: 'plain_text', name: 'BOT_SECRET', text: String(v.BOT_SECRET || '') },
+            { type: 'plain_text', name: 'RELAY_URL', text: domain ? ('https://' + domain) : '' },
+            { type: 'plain_text', name: 'RELAY_SECRET', text: String(v.RELAY_SECRET || '') },
+            { type: 'plain_text', name: 'WEBHOOK_SECRET', text: String(v.WEBHOOK_SECRET || '') },
+            { type: 'plain_text', name: 'SHARED_KEY', text: 'false' },
+            { type: 'durable_object_namespace', name: 'BOT', class_name: 'BotStateV5' },
+          ],
+          migrations: { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] },
+        };
+        const form = new FormData();
+        form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+        for (const p of paths) {
+          form.append(p, new Blob([files[p]], { type: 'application/javascript+module' }), p);
+        }
+        const res = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/scripts/' + encodeURIComponent(name), {
+          method: 'PUT', headers: { Authorization: 'Bearer ' + cfToken() }, body: form,
+        });
+        const j = await res.json().catch(() => ({}));
+        const dep = { ok: res.ok && j.success === true, status: res.status, errors: j.errors || null, result_id: (j.result || {}).id || null };
+        note('deployreal', { botId, files: paths.length, ok: dep.ok, status: dep.status, errors: dep.errors });
+        let sub = null, url2 = null, wh = null;
+        if (dep.ok) {
+          await cfEnableSubdomain(name);
+          sub = await cfSubdomain();
+          url2 = sub ? ('https://' + name + '.' + sub + '.workers.dev') : null;
+          wh = await setWebhookForBot(String(v.BOT_TOKEN || ''), url2, String(v.WEBHOOK_SECRET || ''));
+          note('deployreal_webhook', { ok: wh.ok, url: wh.url, info: wh.info });
+        }
+        return send(200, { deploy: dep, worker_url: url2, webhook: wh });
+      });
+      return;
     }
 
     if (url.pathname === '/workerprobe') {
