@@ -781,6 +781,19 @@ const server = http.createServer(async (req, res) => {
           ],
           migrations: body.mig === null ? undefined : (body.mig || { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] }),
         };
+        // Every product env var the template needs, in one list. Values come from the
+        // relay's own variables, or from body.vars when the caller passes them explicitly,
+        // so adding a new variable is a one-line change here and never a silent gap.
+        const WORKER_VARS = ['TRANSCRIBE_MODEL', 'FORMAT_MODEL', 'LANGUAGE_CODES', 'VOCABULARY',
+          'RELAY_MAX_BYTES', 'RELAY_SEED_MB', 'RELAY_SEED_MONTH', 'OWNER_CHAT_ID', 'GEMINI_BASE_URL'];
+        const supplied = body.vars || {};
+        for (const name of WORKER_VARS) {
+          const raw = supplied[name] !== undefined ? supplied[name] : v[name];
+          if (raw === undefined || raw === null || String(raw) === '') continue;
+          metadata.bindings.push({ type: 'plain_text', name, text: String(raw) });
+        }
+        note('deployreal_vars', { names: metadata.bindings.filter(b => b.type === 'plain_text').map(b => b.name) });
+
         const form = new FormData();
         form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
         for (const p of paths) {
@@ -805,6 +818,33 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+
+
+    if (url.pathname === '/wadmin') {
+      // Operator read-through to the bot worker's own /admin routes. The admin secret never
+      // leaves the server: it is read from the bot's relay variables and added here.
+      const botId = Number(url.searchParams.get('bot_id'));
+      const path = url.searchParams.get('path') || '/admin/state';
+      const projectId = process.env.RAILWAY_PROJECT_ID;
+      const environmentId = process.env.RAILWAY_ENVIRONMENT_ID;
+      const pl = await gql('query($id: String!) { project(id: $id) { services { edges { node { id name } } } } }', { id: projectId });
+      const services = pl.ok ? pl.data.project.services.edges.map(e => e.node) : [];
+      const relay = services.find(x => x.name === 'relay-' + botId);
+      if (!relay) return send(400, { error: 'no relay service for bot', botId });
+      const vr = await gql('query($p: String!, $e: String!, $s: String!) { variables(projectId: $p, environmentId: $e, serviceId: $s) }', { p: projectId, e: environmentId, s: relay.id });
+      const v = (vr.ok && vr.data.variables) || {};
+      const sub = await cfSubdomain();
+      if (!sub) return send(400, { error: 'no workers.dev subdomain' });
+      const qs = new URLSearchParams(url.search);
+      qs.delete('bot_id');
+      qs.delete('path');
+      const target = 'https://mofarregh-bot-' + botId + '.' + sub + '.workers.dev' + path + (qs.toString() ? '?' + qs.toString() : '');
+      const r = await fetch(target, { headers: { 'x-admin-secret': String(v.WEBHOOK_SECRET || '') } });
+      const text = await r.text();
+      note('wadmin', { path, status: r.status, bytes: text.length });
+      res.writeHead(r.status, { 'Content-Type': 'application/json; charset=utf-8' });
+      return res.end(text);
+    }
 
     if (url.pathname === '/botdoc') {
       // Fetch the last document a bot received, via the Bot API, and stream its bytes.
