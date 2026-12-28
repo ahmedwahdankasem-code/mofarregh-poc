@@ -356,6 +356,52 @@ const server = http.createServer(async (req, res) => {
 
     if (url.pathname === '/log') return send(200, state.log);
 
+    if (url.pathname === '/mgrwebhook') {
+      const mgr = process.env.MANAGER_BOT_TOKEN;
+      if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN in env' });
+      const set = await fetch('https://api.telegram.org/bot' + mgr + '/setWebhook', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: BASE + '/mgr/hook', allowed_updates: ['message', 'managed_bot'] }),
+      }).then(r => r.json()).catch(e => ({ err: String(e) }));
+      const info = await fetch('https://api.telegram.org/bot' + mgr + '/getWebhookInfo').then(r => r.json()).catch(e => ({ err: String(e) }));
+      note('mgr_webhook', { ok: set.ok === true, url: info.result && info.result.url, pending: info.result && info.result.pending_update_count, last_error: info.result && info.result.last_error_message });
+      return send(200, { setWebhook: set, getWebhookInfo: info });
+    }
+
+    if (url.pathname === '/mgr/hook' && req.method === 'POST') {
+      let mbody = '';
+      req.on('data', c => mbody += c);
+      req.on('end', async () => {
+        let upd = {};
+        try { upd = JSON.parse(mbody); } catch {}
+        const mgr = process.env.MANAGER_BOT_TOKEN;
+        const kind = upd.managed_bot ? 'managed_bot' : (upd.message ? 'message' : 'other');
+        note('mgr_hook', {
+          kind,
+          update_id: upd.update_id,
+          from: upd.message && upd.message.from && upd.message.from.id,
+          chat: upd.message && upd.message.chat && upd.message.chat.id,
+          text: upd.message && upd.message.text,
+          managed_bot_id: upd.managed_bot && upd.managed_bot.bot && upd.managed_bot.bot.id,
+          managed_bot_username: upd.managed_bot && upd.managed_bot.bot && upd.managed_bot.bot.username,
+          managed_user_id: upd.managed_bot && upd.managed_bot.user && upd.managed_bot.user.id,
+        });
+        if (mgr && upd.message && upd.message.chat) {
+          const r = await fetch('https://api.telegram.org/bot' + mgr + '/sendMessage', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              chat_id: upd.message.chat.id,
+              text: 'Tap the button below to create your own transcription bot.',
+              reply_markup: { keyboard: [[{ text: 'Create my bot', request_managed_bot: true }]], resize_keyboard: true, one_time_keyboard: true },
+            }),
+          }).then(x => x.json()).catch(e => ({ err: String(e) }));
+          note('mgr_create_button', { ok: r.ok === true, err: r.description || null });
+        }
+        res.writeHead(200); res.end('ok');
+      });
+      return;
+    }
+
     if (url.pathname === '/tg/hook' && req.method === 'POST') {
       let body = '';
       req.on('data', c => body += c);
