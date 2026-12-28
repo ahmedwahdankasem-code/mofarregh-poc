@@ -393,6 +393,36 @@ const server = http.createServer(async (req, res) => {
       return send(200, { setWebhook: set, getWebhookInfo: info });
     }
 
+    if (url.pathname === '/brandinfo') {
+      const t = state.managedBotToken;
+      if (!t) return send(400, { error: 'no managed bot token' });
+      const get = async (m) => fetch('https://api.telegram.org/bot' + t + '/' + m).then(x => x.json()).catch(e => ({ err: String(e) }));
+      const out = {};
+      for (const m of ['getMyName', 'getMyDescription', 'getMyShortDescription', 'getMyCommands', 'getMe']) {
+        const r = await get(m);
+        out[m] = r.ok ? r.result : (r.description || r.err);
+      }
+      return send(200, out);
+    }
+
+    if (url.pathname === '/setphoto' && req.method === 'POST') {
+      const t = state.managedBotToken;
+      if (!t) return send(400, { error: 'no managed bot token' });
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', async () => {
+        const buf = Buffer.concat(chunks);
+        const ct = req.headers['content-type'] || 'multipart/form-data';
+        const r = await fetch('https://api.telegram.org/bot' + t + '/setMyProfilePhoto', {
+          method: 'POST', headers: { 'Content-Type': ct }, body: buf,
+        }).then(x => x.json()).catch(e => ({ err: String(e) }));
+        note('setphoto', { ok: r.ok === true, err: r.description || null, bytes: buf.length });
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ ok: r.ok === true, err: r.description || r.err || null, bytes: buf.length }));
+      });
+      return;
+    }
+
     if (url.pathname === '/brand') {
       const t = state.managedBotToken;
       if (!t) return send(400, { error: 'no managed bot token: call /tgmanaged?user_id=<id> first' });
