@@ -145,10 +145,11 @@ async function provision() {
 }
 
 async function sendCreateButton(token, chatId) {
+  const rid = 'rmb_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
   const shapes = [
-    { label: 'object-empty', btn: { text: 'Create my bot', request_managed_bot: {} } },
-    { label: 'object-name', btn: { text: 'Create my bot', request_managed_bot: { name: 'My transcriber' } } },
-    { label: 'object-name-username', btn: { text: 'Create my bot', request_managed_bot: { name: 'My transcriber', username: 'my_transcriber_bot' } } },
+    { label: 'rid', btn: { text: 'Create my bot', request_managed_bot: { request_id: rid } } },
+    { label: 'rid+name', btn: { text: 'Create my bot', request_managed_bot: { request_id: rid, name: 'My transcriber' } } },
+    { label: 'rid+name+username', btn: { text: 'Create my bot', request_managed_bot: { request_id: rid, name: 'My transcriber', username: 'my_transcriber_' + Math.floor(Math.random() * 9000 + 1000) + '_bot' } } },
   ];
   const tried = [];
   for (const s of shapes) {
