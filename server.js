@@ -339,13 +339,26 @@ async function deployRealWorkerNoRelay(botId, botToken, botSecret, webhookSecret
     migrations: { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] },
   };
   const paths = Object.keys(WORKER_BUNDLE);
-  const form = new FormData();
-  form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
-  for (const p of paths) form.append(p, new Blob([WORKER_BUNDLE[p]], { type: 'application/javascript+module' }), p);
-  const res = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/scripts/' + encodeURIComponent(name), {
-    method: 'PUT', headers: { Authorization: 'Bearer ' + cfToken() }, body: form,
-  });
-  const j = await res.json().catch(() => ({}));
+  const put = async (meta) => {
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
+    for (const p of paths) form.append(p, new Blob([WORKER_BUNDLE[p]], { type: 'application/javascript+module' }), p);
+    const r = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/scripts/' + encodeURIComponent(name), {
+      method: 'PUT', headers: { Authorization: 'Bearer ' + cfToken() }, body: form,
+    });
+    const b = await r.json().catch(() => ({}));
+    return { r, b };
+  };
+  // A script that already carries the v5 tag rejects a second migration with 412; a brand
+  // new script needs it, otherwise the BotStateV5 binding has no class behind it. Try with,
+  // then once without, so both cases work.
+  let { r: res, b: j } = await put(metadata);
+  let retried = false;
+  if (res.status === 412) {
+    const { migrations, ...noMigrations } = metadata;
+    retried = true;
+    ({ r: res, b: j } = await put(noMigrations));
+  }
   const ok = res.ok && j.success === true;
   let url = null;
   if (ok) {
@@ -353,7 +366,7 @@ async function deployRealWorkerNoRelay(botId, botToken, botSecret, webhookSecret
     const sub = await cfSubdomain();
     url = sub ? ('https://' + name + '.' + sub + '.workers.dev') : null;
   }
-  note('deployreal_no_relay', { botId, files: paths.length, ok, status: res.status, errors: j.errors || null, url });
+  note('deployreal_no_relay', { botId, files: paths.length, ok, status: res.status, retriedWithoutMigrations: retried, errors: j.errors || null, url });
   return { ok, worker: name, url, status: res.status, errors: j.errors || null, files: paths.length };
 }
 
