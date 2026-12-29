@@ -1033,6 +1033,97 @@ const server = http.createServer(async (req, res) => {
       return send(200, r);
     }
 
+    // GET /mgrget[?file=1] — pull the first media out of the MANAGER bot's update queue.
+    // The webhook is taken down first and put back exactly as it was in a finally block, so a
+    // throw in the middle never leaves the bot deaf. Nothing here touches the managed bots.
+    if (url.pathname === '/mgrget') {
+      const mgr = process.env.MANAGER_BOT_TOKEN;
+      if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN in env' });
+      const api = (m, body) =>
+        fetch('https://api.telegram.org/bot' + mgr + '/' + m, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(body || {}),
+        })
+          .then((r) => r.json())
+          .catch((e) => ({ ok: false, err: String(e) }));
+
+      const before = await api('getWebhookInfo', {});
+      const hook = (before && before.result) || {};
+      const savedUrl = hook.url || '';
+      const savedUpdates = hook.allowed_updates || null;
+      let deleted = null;
+      let restored = null;
+      const out = { saved_webhook_url: savedUrl, saved_allowed_updates: savedUpdates };
+      try {
+        deleted = await api('deleteWebhook', { drop_pending_updates: false });
+        out.deleteWebhook_ok = deleted && deleted.ok === true;
+
+        const ups = await api('getUpdates', { limit: 100, timeout: 0, allowed_updates: ['message', 'edited_message'] });
+        const list = (ups && ups.result) || [];
+        out.updates = list.length;
+        let media = null;
+        for (const u of list) {
+          const m = u.message || u.edited_message || u.channel_post || null;
+          if (!m) continue;
+          const pick = m.voice || m.audio || m.video || m.document || m.video_note || null;
+          if (!pick) continue;
+          media = {
+            kind: m.voice ? 'voice' : m.audio ? 'audio' : m.video ? 'video' : m.document ? 'document' : 'video_note',
+            file_id: pick.file_id,
+            file_size: pick.file_size || null,
+            mime_type: pick.mime_type || null,
+            file_name: pick.file_name || null,
+            duration: pick.duration || null,
+            update_id: u.update_id,
+            chat_id: m.chat && m.chat.id,
+            from: (m.from && (m.from.username || m.from.first_name)) || null,
+            date: m.date || null,
+          };
+          break;
+        }
+        out.media = media;
+        if (!media) {
+          out.result = 'no media in the pending updates';
+        } else if (url.searchParams.get('file') === '1') {
+          const size = Number(media.file_size || 0);
+          if (!size || size >= 20 * 1024 * 1024) {
+            out.download = { skipped: true, reason: size ? 'file is 20 MB or bigger' : 'size unknown', file_size: size || null };
+          } else {
+            const g = await api('getFile', { file_id: media.file_id });
+            const path = g && g.result && g.result.file_path;
+            if (!path) {
+              out.download = { skipped: true, reason: 'getFile failed', body: g };
+            } else {
+              const res = await fetch('https://api.telegram.org/file/bot' + mgr + '/' + path);
+              const buf = Buffer.from(await res.arrayBuffer());
+              const dir = require('os').tmpdir();
+              const safe = String(media.file_name || media.file_id).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60);
+              const dest = require('path').join(dir, 'mgrget-' + safe);
+              require('fs').writeFileSync(dest, buf);
+              out.download = { saved: dest, bytes: buf.length, http: res.status };
+            }
+          }
+        } else {
+          out.download = { skipped: true, reason: 'add &file=1 to download the bytes' };
+        }
+        out.result = 'ok';
+      } finally {
+        if (savedUrl) {
+          const body = { url: savedUrl };
+          if (savedUpdates) body.allowed_updates = savedUpdates;
+          restored = await api('setWebhook', body);
+          out.setWebhook_ok = restored && restored.ok === true;
+          out.webhook_restored_to = savedUrl;
+        } else {
+          out.webhook_restored_to = null;
+          out.note = 'no webhook was set before the call; left as it was';
+        }
+        note('mgrget', { updates: out.updates, has_media: !!out.media, restored: out.setWebhook_ok === true });
+      }
+      return send(200, out);
+    }
+
     return send(404, { error: 'not found' });
   } catch (e) {
     note('error', { message: String(e && e.message || e) });
