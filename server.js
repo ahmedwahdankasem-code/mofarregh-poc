@@ -378,6 +378,16 @@ async function factory(botId, userId, username) {
         reason: 'no room: this project already runs ' + services.length + ' services and the free plan allows 3. Ask the user to free a slot or upgrade before we can add the relay.',
       });
       rec.relay = { provisioned: false, reason: 'no service slot', projectId };
+      // No slot for a relay, but the bot still has to answer: deploy the worker on its own,
+      // with no RELAY_URL/RELAY_SECRET, and point Telegram at it. Without this the bot is
+      // created dead and the user's /start lands nowhere. Files up to Telegram's 20 MB bot
+      // cap transcribe normally; anything bigger takes the worker's upload-page path.
+      const dwNoRelay = await deployWorker(botId, botToken, null, { relaySecret: '', botSecret, webhookSecret });
+      push('deployWorker_no_relay', { ok: dwNoRelay.ok, worker: dwNoRelay.worker, url: dwNoRelay.url, status: dwNoRelay.status });
+      const whNoRelay = await setWebhookForBot(botToken, dwNoRelay.url, webhookSecret);
+      push('setWebhook_no_relay', whNoRelay);
+      rec.webhook = { url: whNoRelay.url || null, ok: whNoRelay.ok === true };
+      rec.worker = { name: dwNoRelay.worker || null, url: dwNoRelay.url || null, relay: false };
       state.bots[botId] = rec;
       return rec;
     }
