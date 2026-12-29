@@ -322,10 +322,15 @@ async function deployRealWorkerNoRelay(botId, botToken, botSecret, webhookSecret
     { type: 'plain_text', name: 'SHARED_KEY', text: 'false' },
     { type: 'durable_object_namespace', name: 'BOT', class_name: 'BotStateV5' },
   ];
-  // Same product variables the relay path copies, when the harness itself carries them.
-  for (const key of ['TRANSCRIBE_MODEL', 'FORMAT_MODEL']) {
-    const v = process.env[key];
-    if (v) bindings.push({ type: 'plain_text', name: key, text: String(v) });
+  // Same product variables the relay path copies. Defaults here, not left to the harness
+  // environment: a bot without FORMAT_MODEL silently delivers raw text, and the user was
+  // promised a formatted file.
+  const PRODUCT_VARS = {
+    TRANSCRIBE_MODEL: process.env.TRANSCRIBE_MODEL || 'gemini-transcribe-1',
+    FORMAT_MODEL: process.env.FORMAT_MODEL || 'gemini-3.8-flash',
+  };
+  for (const [key, v] of Object.entries(PRODUCT_VARS)) {
+    bindings.push({ type: 'plain_text', name: key, text: String(v) });
   }
   const metadata = {
     main_module: 'src/worker.js',
