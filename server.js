@@ -296,6 +296,62 @@ async function deployWorker(botId, botToken, relayUrl, secrets) {
   return { ok: dep.ok, worker: name, url, status: dep.status, errors: dep.errors };
 }
 
+// The real worker package, committed next to this file as a gzipped base64 JSON map of
+// src/*.js. Used when there is no relay slot: the bot must still be a real bot, not a stub.
+const WORKER_BUNDLE = (() => {
+  try {
+    const fs = require('fs'), path = require('path'), zlib = require('zlib');
+    const b = fs.readFileSync(path.join(__dirname, 'worker-bundle.b64'), 'utf8').trim();
+    return JSON.parse(zlib.gunzipSync(Buffer.from(b, 'base64')).toString('utf8'));
+  } catch (e) {
+    return null;
+  }
+})();
+
+/** Deploy the same multi-module worker /deployreal deploys, with no relay configured. */
+async function deployRealWorkerNoRelay(botId, botToken, botSecret, webhookSecret) {
+  if (!cfToken()) return { ok: false, skipped: true, reason: CF_SEAM.reason };
+  if (!WORKER_BUNDLE) return { ok: false, reason: 'worker bundle missing next to server.js' };
+  const name = 'mofarregh-bot-' + botId;
+  const bindings = [
+    { type: 'plain_text', name: 'BOT_TOKEN', text: String(botToken) },
+    { type: 'plain_text', name: 'BOT_SECRET', text: String(botSecret) },
+    { type: 'plain_text', name: 'RELAY_URL', text: '' },
+    { type: 'plain_text', name: 'RELAY_SECRET', text: '' },
+    { type: 'plain_text', name: 'WEBHOOK_SECRET', text: String(webhookSecret) },
+    { type: 'plain_text', name: 'SHARED_KEY', text: 'false' },
+    { type: 'durable_object_namespace', name: 'BOT', class_name: 'BotStateV5' },
+  ];
+  // Same product variables the relay path copies, when the harness itself carries them.
+  for (const key of ['TRANSCRIBE_MODEL', 'FORMAT_MODEL']) {
+    const v = process.env[key];
+    if (v) bindings.push({ type: 'plain_text', name: key, text: String(v) });
+  }
+  const metadata = {
+    main_module: 'src/worker.js',
+    compatibility_date: '2026-12-01',
+    bindings,
+    migrations: { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] },
+  };
+  const paths = Object.keys(WORKER_BUNDLE);
+  const form = new FormData();
+  form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
+  for (const p of paths) form.append(p, new Blob([WORKER_BUNDLE[p]], { type: 'application/javascript+module' }), p);
+  const res = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/scripts/' + encodeURIComponent(name), {
+    method: 'PUT', headers: { Authorization: 'Bearer ' + cfToken() }, body: form,
+  });
+  const j = await res.json().catch(() => ({}));
+  const ok = res.ok && j.success === true;
+  let url = null;
+  if (ok) {
+    await cfEnableSubdomain(name);
+    const sub = await cfSubdomain();
+    url = sub ? ('https://' + name + '.' + sub + '.workers.dev') : null;
+  }
+  note('deployreal_no_relay', { botId, files: paths.length, ok, status: res.status, errors: j.errors || null, url });
+  return { ok, worker: name, url, status: res.status, errors: j.errors || null, files: paths.length };
+}
+
 async function factory(botId, userId, username) {
   const rec = { botId, userId, username, at: new Date().toISOString(), steps: [] };
   const push = (step, data) => { rec.steps.push({ step, ...data }); };
@@ -310,7 +366,7 @@ async function factory(botId, userId, username) {
   push('getManagedBotToken', { ok: true, token_len: String(botToken).length });
 
   const short = 'حوّل تسجيلاتك إلى ملف وورد منسّق داخل تيليجرام — بمفتاحك أنت.';
-  const desc = 'أرسل أي تسجيل محاضرة (صوت أو فيديو حتى ٣٠٠ ميجا) ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
+  const desc = 'أرسل أي تسجيل محاضرة — صوت أو فيديو — ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
   const call = async (method, payload) => {
     const r = await fetch('https://api.telegram.org/bot' + botToken + '/' + method, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
@@ -382,11 +438,13 @@ async function factory(botId, userId, username) {
       // with no RELAY_URL/RELAY_SECRET, and point Telegram at it. Without this the bot is
       // created dead and the user's /start lands nowhere. Files up to Telegram's 20 MB bot
       // cap transcribe normally; anything bigger takes the worker's upload-page path.
-      const dwNoRelay = await deployWorker(botId, botToken, null, { relaySecret: '', botSecret, webhookSecret });
-      push('deployWorker_no_relay', { ok: dwNoRelay.ok, worker: dwNoRelay.worker, url: dwNoRelay.url, status: dwNoRelay.status });
-      const whNoRelay = await setWebhookForBot(botToken, dwNoRelay.url, webhookSecret);
-      push('setWebhook_no_relay', whNoRelay);
-      rec.webhook = { url: whNoRelay.url || null, ok: whNoRelay.ok === true };
+      const dwNoRelay = await deployRealWorkerNoRelay(botId, botToken, botSecret, webhookSecret);
+      push('deployWorker_no_relay', { ok: dwNoRelay.ok, worker: dwNoRelay.worker, url: dwNoRelay.url, status: dwNoRelay.status, files: dwNoRelay.files, reason: dwNoRelay.reason });
+      if (dwNoRelay.ok) {
+        const whNoRelay = await setWebhookForBot(botToken, dwNoRelay.url, webhookSecret);
+        push('setWebhook_no_relay', whNoRelay);
+        rec.webhook = { url: whNoRelay.url || null, ok: whNoRelay.ok === true };
+      }
       rec.worker = { name: dwNoRelay.worker || null, url: dwNoRelay.url || null, relay: false };
       state.bots[botId] = rec;
       return rec;
@@ -956,7 +1014,7 @@ const server = http.createServer(async (req, res) => {
         return { method, ok: r.ok === true, err: r.description || r.err || null };
       };
       const short = 'حوّل تسجيلاتك إلى ملف وورد منسّق داخل تيليجرام — بمفتاحك أنت.';
-      const desc = 'أرسل أي تسجيل محاضرة (صوت أو فيديو حتى ٣٠٠ ميجا) ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
+      const desc = 'أرسل أي تسجيل محاضرة — صوت أو فيديو — ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
       const out = [];
       out.push(await call('setMyShortDescription', { short_description: short }));
       out.push(await call('setMyDescription', { description: desc }));
