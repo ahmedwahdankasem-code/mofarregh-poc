@@ -479,7 +479,7 @@ async function sendCreateButton(token, chatId) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId,
-        text: 'Tap the button below to create your own transcription bot.',
+        text: 'أهلًا 👋\nأنا «مُفرّغ».\nبضغطة واحدة تعمل بوت تفريغ خاص بك — تجيب مفتاح مجاني من Google AI Studio (مش محتاج كارت)، وبعدها تبعتله ريكورداتك ويرجّعلك ملف Word فيه التفريغ كلمة بكلمة.\n\nدوس الزرار اللي تحت 👇',
         reply_markup: { keyboard: [[s.btn]], resize_keyboard: true, one_time_keyboard: true },
       }),
     }).then(x => x.json()).catch(e => ({ err: String(e) }));
