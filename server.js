@@ -208,26 +208,6 @@ async function cfDeleteScript(name) {
   return { ok: res.ok && json.success === true, status: res.status, errors: json.errors || null };
 }
 
-const WORKER_SRC = `export default {
-  async fetch(request, env, ctx) {
-    if (request.method !== 'POST') return new Response('ok', { status: 200 });
-    const secret = request.headers.get('x-telegram-bot-api-secret-token') || '';
-    if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) return new Response('forbidden', { status: 403 });
-    let upd = {};
-    try { upd = await request.json(); } catch (e) { return new Response('ok', { status: 200 }); }
-    const msg = upd.message || upd.edited_message;
-    if (msg && msg.chat && msg.text) {
-      const reply = 'وصلتني رسالتك. أرسل ملف صوت أو فيديو وأرجعه لك مفرّغًا، وأضف مفتاح Gemini بتاعك مرة واحدة من /start.';
-      ctx.waitUntil(fetch('https://api.telegram.org/bot' + env.BOT_TOKEN + '/sendMessage', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ chat_id: msg.chat.id, text: reply }),
-      }));
-    }
-    return new Response('ok', { status: 200 });
-  },
-};
-`;
 
 async function cfEnableSubdomain(name) {
   const token = cfToken();
@@ -276,24 +256,9 @@ async function setWebhookForBot(botToken, workerUrl, secret) {
 }
 
 async function deployWorker(botId, botToken, relayUrl, secrets) {
-  // Single seam: the only Cloudflare-specific step.
-  if (!cfToken()) return { ok: false, skipped: true, reason: CF_SEAM.reason };
-  const name = 'mofarregh-bot-' + botId;
-  const src = WORKER_SRC;
-  const bindings = [
-    { type: 'plain_text', name: 'BOT_TOKEN', text: String(botToken) },
-    { type: 'plain_text', name: 'RELAY_URL', text: String(relayUrl || '') },
-    { type: 'plain_text', name: 'RELAY_SECRET', text: String(secrets.relaySecret) },
-    { type: 'plain_text', name: 'WEBHOOK_SECRET', text: String(secrets.webhookSecret) },
-  ];
-  const dep = await cfDeployScript(name, src, bindings);
-  // Publish the script on its workers.dev route, otherwise the hostname serves
-  // Cloudflare's placeholder page and Telegram's webhook posts never arrive.
-  if (dep.ok) await cfEnableSubdomain(name);
-  const sub = await cfSubdomain();
-  const url = (dep.ok && sub) ? ('https://' + name + '.' + sub + '.workers.dev') : null;
-  note('deployWorker', { botId, name, ok: dep.ok, status: dep.status, errors: dep.errors, url });
-  return { ok: dep.ok, worker: name, url, status: dep.status, errors: dep.errors };
+  // One code path for every bot: the real multi-module package. The only thing that changes
+  // between a bot with a relay and one without is RELAY_URL/RELAY_SECRET being empty.
+  return deployWorkerPackage(botId, botToken, relayUrl || '', (secrets && secrets.relaySecret) || '', (secrets && secrets.botSecret) || '', (secrets && secrets.webhookSecret) || '');
 }
 
 // The real worker package, committed next to this file as a gzipped base64 JSON map of
@@ -310,14 +275,19 @@ const WORKER_BUNDLE = (() => {
 
 /** Deploy the same multi-module worker /deployreal deploys, with no relay configured. */
 async function deployRealWorkerNoRelay(botId, botToken, botSecret, webhookSecret) {
+  return deployWorkerPackage(botId, botToken, '', '', botSecret, webhookSecret);
+}
+
+/** Deploy the real package for one bot: relay settings empty or filled, everything else same. */
+async function deployWorkerPackage(botId, botToken, relayUrl, relaySecret, botSecret, webhookSecret) {
   if (!cfToken()) return { ok: false, skipped: true, reason: CF_SEAM.reason };
   if (!WORKER_BUNDLE) return { ok: false, reason: 'worker bundle missing next to server.js' };
   const name = 'mofarregh-bot-' + botId;
   const bindings = [
     { type: 'plain_text', name: 'BOT_TOKEN', text: String(botToken) },
     { type: 'plain_text', name: 'BOT_SECRET', text: String(botSecret) },
-    { type: 'plain_text', name: 'RELAY_URL', text: '' },
-    { type: 'plain_text', name: 'RELAY_SECRET', text: '' },
+    { type: 'plain_text', name: 'RELAY_URL', text: String(relayUrl || '') },
+    { type: 'plain_text', name: 'RELAY_SECRET', text: String(relaySecret || '') },
     { type: 'plain_text', name: 'WEBHOOK_SECRET', text: String(webhookSecret) },
     { type: 'plain_text', name: 'SHARED_KEY', text: 'false' },
     { type: 'durable_object_namespace', name: 'BOT', class_name: 'BotStateV5' },
