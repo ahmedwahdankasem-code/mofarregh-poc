@@ -164,6 +164,9 @@ async function provision() {
 }
 
 const RELAY_IMAGE_DIGEST = 'ghcr.io/ahmedwahdankasem-code/tg-relay@sha256:d953947cdebf6ec2aad08a7ee692ce402cb1809c0aa62f3872654e2e92960d5a';
+// The bot now ships from source: Railway builds the repo and runs `node src/poll.js`,
+// which polls Telegram and serves the upload page in one process.
+const BOT_REPO = 'ahmedwahdankasem-code/tg-transcriber';
 const TEMPLATE_PROJECT_ID = '5d8bc537-ecf5-4252-b8f1-c76bfe751f13';
 const TEMPLATE_ENV_ID = '6052c928-8f86-4c5a-96fb-beb5ea38ee40';
 const TEMPLATE_RELAY_SERVICE_ID = '15b57d2a-382c-4ca1-86fb-e33c89ae3a2a';
@@ -208,6 +211,26 @@ async function cfDeleteScript(name) {
   return { ok: res.ok && json.success === true, status: res.status, errors: json.errors || null };
 }
 
+const WORKER_SRC = `export default {
+  async fetch(request, env, ctx) {
+    if (request.method !== 'POST') return new Response('ok', { status: 200 });
+    const secret = request.headers.get('x-telegram-bot-api-secret-token') || '';
+    if (env.WEBHOOK_SECRET && secret !== env.WEBHOOK_SECRET) return new Response('forbidden', { status: 403 });
+    let upd = {};
+    try { upd = await request.json(); } catch (e) { return new Response('ok', { status: 200 }); }
+    const msg = upd.message || upd.edited_message;
+    if (msg && msg.chat && msg.text) {
+      const reply = 'وصلتني رسالتك. أرسل ملف صوت أو فيديو وأرجعه لك مفرّغًا، وأضف مفتاح Gemini بتاعك مرة واحدة من /start.';
+      ctx.waitUntil(fetch('https://api.telegram.org/bot' + env.BOT_TOKEN + '/sendMessage', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ chat_id: msg.chat.id, text: reply }),
+      }));
+    }
+    return new Response('ok', { status: 200 });
+  },
+};
+`;
 
 async function cfEnableSubdomain(name) {
   const token = cfToken();
@@ -242,7 +265,7 @@ async function setWebhookForBot(botToken, workerUrl, secret) {
   const url = workerUrl + '/tg';
   const r = await fetch('https://api.telegram.org/bot' + botToken + '/setWebhook', {
     method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, secret_token: secret, allowed_updates: ['message', 'edited_message', 'callback_query'] }),
+    body: JSON.stringify({ url, secret_token: secret, allowed_updates: ['message', 'edited_message'] }),
   }).then(x => x.json()).catch(e => ({ err: String(e) }));
   const info = await fetch('https://api.telegram.org/bot' + botToken + '/getWebhookInfo')
     .then(x => x.json()).catch(e => ({ err: String(e) }));
@@ -256,88 +279,24 @@ async function setWebhookForBot(botToken, workerUrl, secret) {
 }
 
 async function deployWorker(botId, botToken, relayUrl, secrets) {
-  // One code path for every bot: the real multi-module package. The only thing that changes
-  // between a bot with a relay and one without is RELAY_URL/RELAY_SECRET being empty.
-  return deployWorkerPackage(botId, botToken, relayUrl || '', (secrets && secrets.relaySecret) || '', (secrets && secrets.botSecret) || '', (secrets && secrets.webhookSecret) || '');
-}
-
-// The real worker package, committed next to this file as a gzipped base64 JSON map of
-// src/*.js. Used when there is no relay slot: the bot must still be a real bot, not a stub.
-const WORKER_BUNDLE = (() => {
-  try {
-    const fs = require('fs'), path = require('path'), zlib = require('zlib');
-    const b = fs.readFileSync(path.join(__dirname, 'worker-bundle.b64'), 'utf8').trim();
-    return JSON.parse(zlib.gunzipSync(Buffer.from(b, 'base64')).toString('utf8'));
-  } catch (e) {
-    return null;
-  }
-})();
-
-/** Deploy the same multi-module worker /deployreal deploys, with no relay configured. */
-async function deployRealWorkerNoRelay(botId, botToken, botSecret, webhookSecret) {
-  return deployWorkerPackage(botId, botToken, '', '', botSecret, webhookSecret);
-}
-
-/** Deploy the real package for one bot: relay settings empty or filled, everything else same. */
-async function deployWorkerPackage(botId, botToken, relayUrl, relaySecret, botSecret, webhookSecret) {
+  // Single seam: the only Cloudflare-specific step.
   if (!cfToken()) return { ok: false, skipped: true, reason: CF_SEAM.reason };
-  if (!WORKER_BUNDLE) return { ok: false, reason: 'worker bundle missing next to server.js' };
   const name = 'mofarregh-bot-' + botId;
+  const src = WORKER_SRC;
   const bindings = [
     { type: 'plain_text', name: 'BOT_TOKEN', text: String(botToken) },
-    { type: 'plain_text', name: 'BOT_SECRET', text: String(botSecret) },
     { type: 'plain_text', name: 'RELAY_URL', text: String(relayUrl || '') },
-    { type: 'plain_text', name: 'RELAY_SECRET', text: String(relaySecret || '') },
-    { type: 'plain_text', name: 'WEBHOOK_SECRET', text: String(webhookSecret) },
-    { type: 'plain_text', name: 'SHARED_KEY', text: 'false' },
-    { type: 'durable_object_namespace', name: 'BOT', class_name: 'BotStateV5' },
+    { type: 'plain_text', name: 'RELAY_SECRET', text: String(secrets.relaySecret) },
+    { type: 'plain_text', name: 'WEBHOOK_SECRET', text: String(secrets.webhookSecret) },
   ];
-  // Same product variables the relay path copies. Defaults here, not left to the harness
-  // environment: a bot without FORMAT_MODEL silently delivers raw text, and the user was
-  // promised a formatted file.
-  const PRODUCT_VARS = {
-    TRANSCRIBE_MODEL: process.env.TRANSCRIBE_MODEL || 'gemini-transcribe-1',
-    FORMAT_MODEL: process.env.FORMAT_MODEL || 'gemini-3.8-flash',
-  };
-  for (const [key, v] of Object.entries(PRODUCT_VARS)) {
-    bindings.push({ type: 'plain_text', name: key, text: String(v) });
-  }
-  const metadata = {
-    main_module: 'src/worker.js',
-    compatibility_date: '2026-12-01',
-    bindings,
-    migrations: { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] },
-  };
-  const paths = Object.keys(WORKER_BUNDLE);
-  const put = async (meta) => {
-    const form = new FormData();
-    form.append('metadata', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
-    for (const p of paths) form.append(p, new Blob([WORKER_BUNDLE[p]], { type: 'application/javascript+module' }), p);
-    const r = await fetch(CF_API + '/accounts/' + CF_ACCOUNT_ID + '/workers/scripts/' + encodeURIComponent(name), {
-      method: 'PUT', headers: { Authorization: 'Bearer ' + cfToken() }, body: form,
-    });
-    const b = await r.json().catch(() => ({}));
-    return { r, b };
-  };
-  // A script that already carries the v5 tag rejects a second migration with 412; a brand
-  // new script needs it, otherwise the BotStateV5 binding has no class behind it. Try with,
-  // then once without, so both cases work.
-  let { r: res, b: j } = await put(metadata);
-  let retried = false;
-  if (res.status === 412) {
-    const { migrations, ...noMigrations } = metadata;
-    retried = true;
-    ({ r: res, b: j } = await put(noMigrations));
-  }
-  const ok = res.ok && j.success === true;
-  let url = null;
-  if (ok) {
-    await cfEnableSubdomain(name);
-    const sub = await cfSubdomain();
-    url = sub ? ('https://' + name + '.' + sub + '.workers.dev') : null;
-  }
-  note('deployreal_no_relay', { botId, files: paths.length, ok, status: res.status, retriedWithoutMigrations: retried, errors: j.errors || null, url });
-  return { ok, worker: name, url, status: res.status, errors: j.errors || null, files: paths.length };
+  const dep = await cfDeployScript(name, src, bindings);
+  // Publish the script on its workers.dev route, otherwise the hostname serves
+  // Cloudflare's placeholder page and Telegram's webhook posts never arrive.
+  if (dep.ok) await cfEnableSubdomain(name);
+  const sub = await cfSubdomain();
+  const url = (dep.ok && sub) ? ('https://' + name + '.' + sub + '.workers.dev') : null;
+  note('deployWorker', { botId, name, ok: dep.ok, status: dep.status, errors: dep.errors, url });
+  return { ok: dep.ok, worker: name, url, status: dep.status, errors: dep.errors };
 }
 
 async function factory(botId, userId, username) {
@@ -354,7 +313,7 @@ async function factory(botId, userId, username) {
   push('getManagedBotToken', { ok: true, token_len: String(botToken).length });
 
   const short = 'حوّل تسجيلاتك إلى ملف وورد منسّق داخل تيليجرام — بمفتاحك أنت.';
-  const desc = 'أرسل أي تسجيل محاضرة — صوت أو فيديو — ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
+  const desc = 'أرسل أي تسجيل محاضرة (صوت أو فيديو حتى ٣٠٠ ميجا) ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
   const call = async (method, payload) => {
     const r = await fetch('https://api.telegram.org/bot' + botToken + '/' + method, {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload),
@@ -422,18 +381,6 @@ async function factory(botId, userId, username) {
         reason: 'no room: this project already runs ' + services.length + ' services and the free plan allows 3. Ask the user to free a slot or upgrade before we can add the relay.',
       });
       rec.relay = { provisioned: false, reason: 'no service slot', projectId };
-      // No slot for a relay, but the bot still has to answer: deploy the worker on its own,
-      // with no RELAY_URL/RELAY_SECRET, and point Telegram at it. Without this the bot is
-      // created dead and the user's /start lands nowhere. Files up to Telegram's 20 MB bot
-      // cap transcribe normally; anything bigger takes the worker's upload-page path.
-      const dwNoRelay = await deployRealWorkerNoRelay(botId, botToken, botSecret, webhookSecret);
-      push('deployWorker_no_relay', { ok: dwNoRelay.ok, worker: dwNoRelay.worker, url: dwNoRelay.url, status: dwNoRelay.status, files: dwNoRelay.files, reason: dwNoRelay.reason });
-      if (dwNoRelay.ok) {
-        const whNoRelay = await setWebhookForBot(botToken, dwNoRelay.url, webhookSecret);
-        push('setWebhook_no_relay', whNoRelay);
-        rec.webhook = { url: whNoRelay.url || null, ok: whNoRelay.ok === true };
-      }
-      rec.worker = { name: dwNoRelay.worker || null, url: dwNoRelay.url || null, relay: false };
       state.bots[botId] = rec;
       return rec;
     }
@@ -463,7 +410,7 @@ async function factory(botId, userId, username) {
     const sc = rec.reuseRelayId
       ? { ok: true, data: { serviceCreate: { id: rec.reuseRelayId, name: 'relay-' + botId } } }
       : await gql('mutation($input: ServiceCreateInput!) { serviceCreate(input: $input) { id name } }', {
-          input: { projectId, name: 'relay-' + botId, source: { image: RELAY_IMAGE_DIGEST } },
+          input: { projectId, name: 'relay-' + botId, source: { repo: BOT_REPO } },
         });
     push('serviceCreate', { ok: sc.ok, body: sc.ok ? sc.data : sc.body });
     if (sc.ok) {
@@ -481,8 +428,6 @@ async function factory(botId, userId, username) {
             WEBHOOK_SECRET: webhookSecret,
             MONTH_BASELINE_MB: '0',
             MONTH_BASELINE_MONTH: month,
-            TELEGRAM_WORK_DIR: '/var/lib/telegram-bot-api',
-            LOCAL_BOT_API: 'http://127.0.0.1:8081',
             RELAY_MAX_BYTES: '314572800',
           },
         },
@@ -499,14 +444,16 @@ async function factory(botId, userId, username) {
     push('relay_skipped', { reason: !apiId || !apiHash ? 'template credentials unavailable' : 'no project/environment' });
   }
 
-  // Worker deploy: the single seam.
-  const relayUrl = rec.relay.domain ? ('https://' + rec.relay.domain) : null;
-  const dw = await deployWorker(botId, botToken, relayUrl, { relaySecret, botSecret, webhookSecret });
-  push('deployWorker', { ok: dw.ok, worker: dw.worker, url: dw.url, status: dw.status });
-  // The worker is what answers messages, so the webhook must point at it, not at the relay.
-  const wh = await setWebhookForBot(botToken, dw.url, webhookSecret);
-  push('setWebhook', wh);
-  rec.webhook = { url: wh.url || null, ok: wh.ok === true };
+  // No Cloudflare anywhere in this path: the relay service runs the bot itself with
+  // long polling, so there is nothing to deploy and no webhook to set. Clear any
+  // webhook left behind by an earlier attempt, otherwise polling and the webhook
+  // fight over the same updates and the bot looks dead.
+  const wh = await fetch('https://api.telegram.org/bot' + botToken + '/deleteWebhook', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ drop_pending_updates: false }),
+  }).then(x => x.json()).catch(e => ({ ok: false, err: String(e) }));
+  push('webhookCleared', { ok: wh.ok === true, err: wh.description || wh.err || null });
+  rec.webhook = { url: null, ok: wh.ok === true };
 
   // Confirm to the user that their bot exists.
   const hello = await fetch('https://api.telegram.org/bot' + botToken + '/sendMessage', {
@@ -535,7 +482,7 @@ async function sendCreateButton(token, chatId) {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         chat_id: chatId,
-        text: 'أهلًا 👋\nأنا «مُفرّغ».\nبضغطة واحدة تعمل بوت تفريغ خاص بك — تجيب مفتاح مجاني من Google AI Studio (مش محتاج كارت)، وبعدها تبعتله ريكورداتك ويرجّعلك ملف Word فيه التفريغ كلمة بكلمة.\n\nدوس الزرار اللي تحت 👇',
+        text: 'Tap the button below to create your own transcription bot.',
         reply_markup: { keyboard: [[s.btn]], resize_keyboard: true, one_time_keyboard: true },
       }),
     }).then(x => x.json()).catch(e => ({ err: String(e) }));
@@ -835,21 +782,8 @@ const server = http.createServer(async (req, res) => {
             { type: 'plain_text', name: 'SHARED_KEY', text: 'false' },
             { type: 'durable_object_namespace', name: 'BOT', class_name: 'BotStateV5' },
           ],
-          migrations: body.mig === null ? undefined : (body.mig || { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] }),
+          migrations: { new_tag: 'v5', steps: [{ new_sqlite_classes: ['BotStateV5'] }] },
         };
-        // Every product env var the template needs, in one list. Values come from the
-        // relay's own variables, or from body.vars when the caller passes them explicitly,
-        // so adding a new variable is a one-line change here and never a silent gap.
-        const WORKER_VARS = ['TRANSCRIBE_MODEL', 'FORMAT_MODEL', 'LANGUAGE_CODES', 'VOCABULARY',
-          'RELAY_MAX_BYTES', 'RELAY_SEED_MB', 'RELAY_SEED_MONTH', 'OWNER_CHAT_ID', 'GEMINI_BASE_URL'];
-        const supplied = body.vars || {};
-        for (const name of WORKER_VARS) {
-          const raw = supplied[name] !== undefined ? supplied[name] : v[name];
-          if (raw === undefined || raw === null || String(raw) === '') continue;
-          metadata.bindings.push({ type: 'plain_text', name, text: String(raw) });
-        }
-        note('deployreal_vars', { names: metadata.bindings.filter(b => b.type === 'plain_text').map(b => b.name) });
-
         const form = new FormData();
         form.append('metadata', new Blob([JSON.stringify(metadata)], { type: 'application/json' }));
         for (const p of paths) {
@@ -872,78 +806,6 @@ const server = http.createServer(async (req, res) => {
         return send(200, { deploy: dep, worker_url: url2, webhook: wh });
       });
       return;
-    }
-
-
-
-
-    if (url.pathname === '/wdelete') {
-      // Remove the trial worker's script entirely. A Durable Object keeps serving the code
-      // and env it started with, so a fresh script is the only way to prove a new deploy
-      // actually took effect on this trial bot.
-      const botId = Number(url.searchParams.get('bot_id'));
-      const name = 'mofarregh-bot-' + botId;
-      const del = await cfDeleteScript(name);
-      note('wdelete', { name, ok: del.ok, status: del.status });
-      return send(200, { name, deleted: del.ok, status: del.status, errors: del.errors || null });
-    }
-
-    if (url.pathname === '/wadmin') {
-      // Operator read-through to the bot worker's own /admin routes. The admin secret never
-      // leaves the server: it is read from the bot's relay variables and added here.
-      const botId = Number(url.searchParams.get('bot_id'));
-      const path = url.searchParams.get('path') || '/admin/state';
-      const projectId = process.env.RAILWAY_PROJECT_ID;
-      const environmentId = process.env.RAILWAY_ENVIRONMENT_ID;
-      const pl = await gql('query($id: String!) { project(id: $id) { services { edges { node { id name } } } } }', { id: projectId });
-      const services = pl.ok ? pl.data.project.services.edges.map(e => e.node) : [];
-      const relay = services.find(x => x.name === 'relay-' + botId);
-      if (!relay) return send(400, { error: 'no relay service for bot', botId });
-      const vr = await gql('query($p: String!, $e: String!, $s: String!) { variables(projectId: $p, environmentId: $e, serviceId: $s) }', { p: projectId, e: environmentId, s: relay.id });
-      const v = (vr.ok && vr.data.variables) || {};
-      const sub = await cfSubdomain();
-      if (!sub) return send(400, { error: 'no workers.dev subdomain' });
-      const qs = new URLSearchParams(url.search);
-      qs.delete('bot_id');
-      qs.delete('path');
-      const target = 'https://mofarregh-bot-' + botId + '.' + sub + '.workers.dev' + path + (qs.toString() ? '?' + qs.toString() : '');
-      const r = await fetch(target, { headers: { 'x-admin-secret': String(v.WEBHOOK_SECRET || '') } });
-      const text = await r.text();
-      note('wadmin', { path, status: r.status, bytes: text.length });
-      res.writeHead(r.status, { 'Content-Type': 'application/json; charset=utf-8' });
-      return res.end(text);
-    }
-
-    if (url.pathname === '/botdoc') {
-      // Fetch the last document a bot received, via the Bot API, and stream its bytes.
-      // Used to pull the .docx the trial bot produced back into the workspace.
-      const mgr = process.env.MANAGER_BOT_TOKEN || '';
-      if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN' });
-      const want = url.searchParams.get('name') || '';
-      const hookUrl = BASE + '/tg/hook';
-      await fetch('https://api.telegram.org/bot' + mgr + '/deleteWebhook', { method: 'POST' }).catch(() => null);
-      if (url.searchParams.get('hold') === '1') return send(200, { ok: true, held: true });
-      const ups = await fetch('https://api.telegram.org/bot' + mgr + '/getUpdates?limit=100').then(r => r.json()).catch(e => ({ err: String(e) }));
-      const list = (ups && ups.result) || [];
-      let doc = null;
-      for (const u of list) {
-        const d = u.message && u.message.document;
-        if (!d) continue;
-        if (want && !(d.file_name || '').includes(want)) continue;
-        doc = d;
-      }
-      await fetch('https://api.telegram.org/bot' + mgr + '/setWebhook', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ url: hookUrl, allowed_updates: ['message', 'managed_bot'] }),
-      }).catch(() => null);
-      if (!doc) return send(404, { error: 'no document in updates', count: list.length });
-      const gf = await fetch('https://api.telegram.org/bot' + mgr + '/getFile?file_id=' + encodeURIComponent(doc.file_id)).then(r => r.json()).catch(e => ({ err: String(e) }));
-      if (!gf || !gf.ok) return send(400, { error: 'getFile failed', gf });
-      const bin = await fetch('https://api.telegram.org/file/bot' + mgr + '/' + gf.result.file_path);
-      const buf = Buffer.from(await bin.arrayBuffer());
-      note('botdoc', { name: doc.file_name, bytes: buf.length });
-      res.writeHead(200, { 'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document', 'Content-Length': buf.length, 'X-File-Name': encodeURIComponent(doc.file_name || '') });
-      return res.end(buf);
     }
 
     if (url.pathname === '/workerprobe') {
@@ -1002,7 +864,7 @@ const server = http.createServer(async (req, res) => {
         return { method, ok: r.ok === true, err: r.description || r.err || null };
       };
       const short = 'حوّل تسجيلاتك إلى ملف وورد منسّق داخل تيليجرام — بمفتاحك أنت.';
-      const desc = 'أرسل أي تسجيل محاضرة — صوت أو فيديو — ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
+      const desc = 'أرسل أي تسجيل محاضرة (صوت أو فيديو حتى ٣٠٠ ميجا) ويوصلك ملف وورد منسّق بالعربية، بعناوين وطوابع زمنية.\n\nقبل الاستخدام: تضيف مفتاح Gemini الخاص بك مرة واحدة، فيبقى كل استخدام على حسابك أنت.';
       const out = [];
       out.push(await call('setMyShortDescription', { short_description: short }));
       out.push(await call('setMyDescription', { description: desc }));
@@ -1087,97 +949,6 @@ const server = http.createServer(async (req, res) => {
       }
       const r = await tg(method, {});
       return send(200, r);
-    }
-
-    // GET /mgrget[?file=1] — pull the first media out of the MANAGER bot's update queue.
-    // The webhook is taken down first and put back exactly as it was in a finally block, so a
-    // throw in the middle never leaves the bot deaf. Nothing here touches the managed bots.
-    if (url.pathname === '/mgrget') {
-      const mgr = process.env.MANAGER_BOT_TOKEN;
-      if (!mgr) return send(400, { error: 'no MANAGER_BOT_TOKEN in env' });
-      const api = (m, body) =>
-        fetch('https://api.telegram.org/bot' + mgr + '/' + m, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(body || {}),
-        })
-          .then((r) => r.json())
-          .catch((e) => ({ ok: false, err: String(e) }));
-
-      const before = await api('getWebhookInfo', {});
-      const hook = (before && before.result) || {};
-      const savedUrl = hook.url || '';
-      const savedUpdates = hook.allowed_updates || null;
-      let deleted = null;
-      let restored = null;
-      const out = { saved_webhook_url: savedUrl, saved_allowed_updates: savedUpdates };
-      try {
-        deleted = await api('deleteWebhook', { drop_pending_updates: false });
-        out.deleteWebhook_ok = deleted && deleted.ok === true;
-
-        const ups = await api('getUpdates', { limit: 100, timeout: 0, allowed_updates: ['message', 'edited_message'] });
-        const list = (ups && ups.result) || [];
-        out.updates = list.length;
-        let media = null;
-        for (const u of list) {
-          const m = u.message || u.edited_message || u.channel_post || null;
-          if (!m) continue;
-          const pick = m.voice || m.audio || m.video || m.document || m.video_note || null;
-          if (!pick) continue;
-          media = {
-            kind: m.voice ? 'voice' : m.audio ? 'audio' : m.video ? 'video' : m.document ? 'document' : 'video_note',
-            file_id: pick.file_id,
-            file_size: pick.file_size || null,
-            mime_type: pick.mime_type || null,
-            file_name: pick.file_name || null,
-            duration: pick.duration || null,
-            update_id: u.update_id,
-            chat_id: m.chat && m.chat.id,
-            from: (m.from && (m.from.username || m.from.first_name)) || null,
-            date: m.date || null,
-          };
-          break;
-        }
-        out.media = media;
-        if (!media) {
-          out.result = 'no media in the pending updates';
-        } else if (url.searchParams.get('file') === '1') {
-          const size = Number(media.file_size || 0);
-          if (!size || size >= 20 * 1024 * 1024) {
-            out.download = { skipped: true, reason: size ? 'file is 20 MB or bigger' : 'size unknown', file_size: size || null };
-          } else {
-            const g = await api('getFile', { file_id: media.file_id });
-            const path = g && g.result && g.result.file_path;
-            if (!path) {
-              out.download = { skipped: true, reason: 'getFile failed', body: g };
-            } else {
-              const res = await fetch('https://api.telegram.org/file/bot' + mgr + '/' + path);
-              const buf = Buffer.from(await res.arrayBuffer());
-              const dir = require('os').tmpdir();
-              const safe = String(media.file_name || media.file_id).replace(/[^A-Za-z0-9._-]+/g, '_').slice(0, 60);
-              const dest = require('path').join(dir, 'mgrget-' + safe);
-              require('fs').writeFileSync(dest, buf);
-              out.download = { saved: dest, bytes: buf.length, http: res.status };
-            }
-          }
-        } else {
-          out.download = { skipped: true, reason: 'add &file=1 to download the bytes' };
-        }
-        out.result = 'ok';
-      } finally {
-        if (savedUrl) {
-          const body = { url: savedUrl };
-          if (savedUpdates) body.allowed_updates = savedUpdates;
-          restored = await api('setWebhook', body);
-          out.setWebhook_ok = restored && restored.ok === true;
-          out.webhook_restored_to = savedUrl;
-        } else {
-          out.webhook_restored_to = null;
-          out.note = 'no webhook was set before the call; left as it was';
-        }
-        note('mgrget', { updates: out.updates, has_media: !!out.media, restored: out.setWebhook_ok === true });
-      }
-      return send(200, out);
     }
 
     return send(404, { error: 'not found' });
