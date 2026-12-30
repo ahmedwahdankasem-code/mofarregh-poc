@@ -41,7 +41,11 @@ function config(env) {
   if (origin.protocol !== 'https:' || origin.pathname !== '/' || origin.search || origin.hash || origin.username || origin.password) {
     throw new Error('Factory base URL must be an HTTPS origin');
   }
-  return { ...settings, buildArchive, botImage, base: origin.origin, file: env.FACTORY_DATA_FILE || '/data/factory.json' };
+  return {
+    ...settings, buildArchive, botImage, base: origin.origin,
+    allowedWorkspace: env.FACTORY_ALLOWED_WORKSPACE_ID,
+    file: env.FACTORY_DATA_FILE || '/data/factory.json',
+  };
 }
 
 function equal(a, b) {
@@ -183,6 +187,9 @@ async function createFactory(settings, fetchImpl = fetch) {
       throw new Error('Choose exactly one personal Railway workspace and try again.');
     }
     const workspaceId = workspaces[0].id;
+    if (settings.allowedWorkspace && workspaceId !== settings.allowedWorkspace) {
+      throw new Error('This factory is limited to the approved staging workspace.');
+    }
     if (record.railwaySub && (record.railwaySub !== identity.sub || record.workspaceId !== workspaceId)) {
       throw new Error('Reconnect the Railway account and workspace originally linked to this bot.');
     }
