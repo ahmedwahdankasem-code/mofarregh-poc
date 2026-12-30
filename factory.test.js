@@ -148,3 +148,34 @@ test('staging invite admits one Telegram owner and one managed bot', async (t) =
   assert.equal(saved.stagingBotId, 201);
   assert.deepEqual(Object.keys(saved.bots), ['201']);
 });
+
+test('the invited owner can continue setup of a previously registered staging bot', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'factory-adopt-test-'));
+  const file = join(dir, 'state.json');
+  await writeFile(file, JSON.stringify({ bots: {
+    201: { botId: 201, userId: 1, username: 'PreviousTestBot' },
+    202: { botId: 202, userId: 2, username: 'OtherTestBot' },
+  } }));
+  const messages = [];
+  const { server } = await createFactory({
+    managerToken: 'test-manager', base: 'https://factory.example',
+    secret: 'test-secret', stagingInvite: 'invited-owner', stagingBotUsername: 'previoustestbot', file,
+  }, async (url, options) => {
+    assert.ok(url.endsWith('/sendMessage'));
+    messages.push(JSON.parse(options.body));
+    return Response.json({ ok: true, result: true });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const response = await fetch('http://127.0.0.1:' + server.address().port + '/mgr/hook', {
+    method: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'test-secret' },
+    body: JSON.stringify({ message: { from: { id: 1 }, chat: { id: 1, type: 'private' }, text: '/start invited-owner' } }),
+  });
+  assert.equal(response.status, 200);
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(saved.stagingBotId, 201);
+  assert.equal(messages[0].reply_markup.inline_keyboard[0][0].text, 'Connect Railway');
+});

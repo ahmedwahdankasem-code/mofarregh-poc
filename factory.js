@@ -45,6 +45,7 @@ function config(env) {
     ...settings, buildArchive, botImage, base: origin.origin,
     allowedWorkspace: env.FACTORY_ALLOWED_WORKSPACE_ID,
     stagingInvite: env.FACTORY_STAGING_INVITE,
+    stagingBotUsername: env.FACTORY_STAGING_BOT_USERNAME?.toLowerCase(),
     file: env.FACTORY_DATA_FILE || '/data/factory.json',
   };
 }
@@ -69,6 +70,10 @@ async function createFactory(settings, fetchImpl = fetch) {
   const callback = settings.base + '/callback';
   const archive = settings.buildArchive && await readFile(settings.buildArchive);
   if (archive && (archive[0] !== 0x1f || archive[1] !== 0x8b)) throw new Error('Student build archive is not gzip');
+  if (settings.stagingBotUsername) {
+    const registered = Object.values(database.bots).some(({ username }) => username.toLowerCase() === settings.stagingBotUsername);
+    console.log('Requested staging bot in factory storage:', registered ? 'yes' : 'no');
+  }
 
   function save() {
     const snapshot = JSON.stringify(database);
@@ -176,6 +181,9 @@ async function createFactory(settings, fetchImpl = fetch) {
       const invite = message.text.trim().split(/\s+/)[1];
       if (database.stagingOwnerId || !Number.isSafeInteger(message.from?.id) || !equal(invite, settings.stagingInvite)) return;
       database.stagingOwnerId = message.from.id;
+      const existing = settings.stagingBotUsername && Object.values(database.bots).find((record) =>
+        record.userId === message.from.id && record.username.toLowerCase() === settings.stagingBotUsername);
+      if (existing) database.stagingBotId = existing.botId;
       await save();
     }
     const pending = Object.values(database.bots).reverse().find((record) =>
