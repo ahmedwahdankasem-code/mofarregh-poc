@@ -13,6 +13,7 @@ experimental Telegram manager and a Railway OAuth app with the staging URL's
 | `RAILWAY_CLIENT_ID`, `RAILWAY_CLIENT_SECRET` | Railway OAuth application |
 | `FACTORY_OWNER_WORKSPACE_ID` | Operator workspace excluded from student provisioning |
 | `FACTORY_ALLOWED_WORKSPACE_ID` | Restrict staging to one explicitly selected student workspace |
+| `FACTORY_STAGING_INVITE` | Restrict staging to one invited Telegram account and its first managed bot. Generate a random base64url value (up to 64 characters), then open the manager with `?start=<value>`. |
 | `STUDENT_BUILD_ARCHIVE` | Recommended. Path to the private student runtime tarball created by the student-bot CI job |
 | `STUDENT_BOT_IMAGE` | Alternative to the tarball. Immutable student-runtime image digest accessible to the selected Railway workspace |
 | `STUDENT_TELEGRAM_API_ID`, `STUDENT_TELEGRAM_API_HASH` | Telegram application credentials dedicated to student runtime provisioning |

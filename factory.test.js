@@ -113,3 +113,38 @@ test('parallel sign-ins provision only their own managed bots and volumes', asyn
   assert.ok(bots['101'].ready && bots['102'].ready);
   assert.doesNotMatch(saved, /:token|app-hash|access_token/);
 });
+
+test('staging invite admits one Telegram owner and one managed bot', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'factory-invite-test-'));
+  const messages = [];
+  const settings = {
+    managerToken: 'test-manager', managerUsername: 'ManagerTestBot',
+    base: 'https://factory.example', secret: 'test-secret',
+    stagingInvite: 'invited-owner', file: join(dir, 'state.json'),
+  };
+  const { server } = await createFactory(settings, async (url, options) => {
+    assert.ok(url.endsWith('/sendMessage'));
+    messages.push(JSON.parse(options.body));
+    return Response.json({ ok: true, result: true });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const hook = (body) => fetch('http://127.0.0.1:' + server.address().port + '/mgr/hook', {
+    method: 'POST', headers: { 'x-telegram-bot-api-secret-token': settings.secret }, body: JSON.stringify(body),
+  });
+  const start = (id, code) => ({ message: { from: { id }, chat: { id, type: 'private' }, text: '/start ' + code } });
+  const created = (id, botId) => ({ managed_bot: { user: { id }, bot: { id: botId, username: 'Test' + botId + 'Bot' } } });
+  for (const update of [
+    start(2, 'wrong-code'), start(1, settings.stagingInvite), start(2, settings.stagingInvite),
+    created(2, 203), created(1, 201), created(1, 202),
+  ]) assert.equal((await hook(update)).status, 200);
+  assert.equal(messages.length, 2);
+  assert.deepEqual(messages.map(({ chat_id }) => chat_id), [1, 1]);
+  const saved = JSON.parse(await readFile(settings.file, 'utf8'));
+  assert.equal(saved.stagingOwnerId, 1);
+  assert.equal(saved.stagingBotId, 201);
+  assert.deepEqual(Object.keys(saved.bots), ['201']);
+});

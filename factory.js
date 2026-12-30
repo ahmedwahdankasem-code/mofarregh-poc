@@ -44,6 +44,7 @@ function config(env) {
   return {
     ...settings, buildArchive, botImage, base: origin.origin,
     allowedWorkspace: env.FACTORY_ALLOWED_WORKSPACE_ID,
+    stagingInvite: env.FACTORY_STAGING_INVITE,
     file: env.FACTORY_DATA_FILE || '/data/factory.json',
   };
 }
@@ -152,6 +153,8 @@ async function createFactory(settings, fetchImpl = fetch) {
     const bot = managed?.bot || message?.managed_bot_created?.bot;
     const owner = managed?.user || message?.from;
     if (bot && Number.isSafeInteger(bot.id) && Number.isSafeInteger(owner?.id) && /^[a-zA-Z0-9_]+bot$/i.test(bot.username)) {
+      if (settings.stagingInvite && (database.stagingOwnerId !== owner.id ||
+          (database.stagingBotId && database.stagingBotId !== bot.id))) return;
       let record = database.bots[bot.id];
       if (record && record.userId !== owner.id) return;
       if (record && Date.now() - record.lastLinkAt < 5000) return;
@@ -159,13 +162,24 @@ async function createFactory(settings, fetchImpl = fetch) {
         record = { botId: bot.id, userId: owner.id, username: bot.username, projectName: 'mofarregh-' + randomBytes(8).toString('hex') };
         database.bots[bot.id] = record;
       }
+      if (settings.stagingInvite) {
+        database.stagingBotId = bot.id;
+        await save();
+      }
       await sendLink(record);
       record.lastLinkAt = Date.now();
       await save();
       return;
     }
     if (message?.chat?.type !== 'private' || !/^\/start(?:\s|$)/.test(message.text || '')) return;
-    const pending = Object.values(database.bots).reverse().find((record) => record.userId === message.from?.id);
+    if (settings.stagingInvite && message.from?.id !== database.stagingOwnerId) {
+      const invite = message.text.trim().split(/\s+/)[1];
+      if (database.stagingOwnerId || !Number.isSafeInteger(message.from?.id) || !equal(invite, settings.stagingInvite)) return;
+      database.stagingOwnerId = message.from.id;
+      await save();
+    }
+    const pending = Object.values(database.bots).reverse().find((record) =>
+      record.userId === message.from?.id && (!settings.stagingInvite || record.botId === database.stagingBotId));
     if (pending) return sendLink(pending);
     await tg('sendMessage', {
       chat_id: message.chat.id,
@@ -342,7 +356,8 @@ async function createFactory(settings, fetchImpl = fetch) {
         return send(res, 400, 'Sign-in did not complete. Open the manager again to retry.');
       }
       const record = database.bots[session.botId];
-      if (!record || record.ready || provisioning.has(record.botId)) {
+      if (!record || record.ready || provisioning.has(record.botId) ||
+          (settings.stagingInvite && database.stagingBotId !== record.botId)) {
         return send(res, 409, 'Open the manager to check your bot.');
       }
       provisioning.add(record.botId);
