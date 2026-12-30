@@ -223,13 +223,18 @@ test('a healthy replacement inherits the existing pilot Railway resources', asyn
     },
   }));
   const messages = [];
-  const { server } = await createFactory({
+  let checks = 0;
+  const { server, resumePilotReplacement } = await createFactory({
     managerToken: 'test-manager', managerUsername: 'ManagerTestBot', base: 'https://factory.example',
-    secret: 'test-secret', stagingInvite: 'invite', file, allowPilotReplacement: true,
+    secret: 'test-secret', stagingInvite: 'invite', file, allowPilotReplacement: true, pilotResumeBotId: 202,
   }, async (url, options) => {
     const payload = JSON.parse(options.body);
     if (url.endsWith('/getManagedBotToken')) return Response.json({ ok: true, result: payload.user_id + ':token' });
-    if (url.endsWith('/getMe')) return Response.json({ ok: true, result: { id: 202 } });
+    if (url.endsWith('/getChat')) return Response.json({ ok: true, result: { id: 202, username: 'ReplacementBot' } });
+    if (url.endsWith('/getMe')) {
+      if (++checks === 1) return Response.json({ ok: false, error_code: 429, parameters: { retry_after: 1 } }, { status: 429 });
+      return Response.json({ ok: true, result: { id: 202 } });
+    }
     assert.ok(url.endsWith('/sendMessage'));
     messages.push(payload);
     return Response.json({ ok: true, result: true });
@@ -243,10 +248,11 @@ test('a healthy replacement inherits the existing pilot Railway resources', asyn
     method: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'test-secret' }, body: JSON.stringify(body),
   });
   await hook({ message: { from: { id: 1 }, chat: { id: 1, type: 'private' }, text: '/start replace_pilot' } });
-  await hook({ managed_bot: { user: { id: 1 }, bot: { id: 202, username: 'ReplacementBot' } } });
+  await resumePilotReplacement();
   const saved = JSON.parse(await readFile(file, 'utf8'));
   assert.equal(saved.stagingBotId, 202);
   assert.equal(saved.stagingReplacementRequested, false);
+  assert.equal(checks, 2);
   for (const key of ['projectId', 'serviceId', 'volumeId', 'workspaceId', 'railwaySub']) {
     assert.equal(saved.bots[202][key], saved.bots[201][key]);
   }
