@@ -1,0 +1,30 @@
+# Student bot staging
+
+Run `npm run start:factory` on a separate Railway service. Attach a volume at
+`/data` so the link between Telegram and Railway survives a restart. Use the
+experimental Telegram manager and a Railway OAuth app with the staging URL's
+`/callback` registered.
+
+| Setting | Purpose |
+| --- | --- |
+| `FACTORY_MANAGER_USERNAME`, `MANAGER_BOT_TOKEN` | Experimental manager identity |
+| `FACTORY_WEBHOOK_SECRET` | Stable random base64url secret of at least 32 characters |
+| `BASE_URL` | Public HTTPS origin of the staging service |
+| `RAILWAY_CLIENT_ID`, `RAILWAY_CLIENT_SECRET` | Railway OAuth application |
+| `FACTORY_OWNER_WORKSPACE_ID` | Operator workspace excluded from student provisioning |
+| `STUDENT_BOT_IMAGE` | Immutable student-runtime image digest, built with `Dockerfile.factory` and accessible to the selected Railway workspace |
+| `STUDENT_TELEGRAM_API_ID`, `STUDENT_TELEGRAM_API_HASH` | Telegram application credentials dedicated to student runtime provisioning |
+
+The student controls the runtime, including its environment and image. Use an
+application ID and hash intended for redistribution to these runtimes. Image
+distribution needs an explicit access choice. Publishing the image publicly also
+makes the bundled bot code accessible.
+
+Once the staging server is healthy, run `npm run start:factory -- --register-webhook`
+with the same environment. This moves the experimental manager webhook to staging.
+Create a new managed bot from an independent Telegram account and select that
+student's Railway workspace. Forward a recording over 20 MiB and confirm the
+Word file arrives in the chat. Redeploy the student service and confirm the
+Gemini key still works. Measure Railway usage with the service idle and while
+processing audio. The local Telegram connection can keep the service awake,
+so monthly usage on the Free plan must be verified on a live deployment.

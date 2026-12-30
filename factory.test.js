@@ -1,0 +1,102 @@
+const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
+const { mkdtemp, readFile, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { setTimeout: delay } = require('node:timers/promises');
+const test = require('node:test');
+const { createFactory } = require('./factory');
+
+test('parallel sign-ins provision only their own managed bots and volumes', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'factory-test-'));
+  const messages = [];
+  const challenges = new Map();
+  const variables = [];
+  const volumes = [];
+  const calls = [];
+  const settings = {
+    managerToken: 'manager', base: 'https://factory.example', secret: 'test-secret',
+    clientId: 'client', clientSecret: 'private', botImage: 'registry.example/student',
+    blockedWorkspace: 'operator', file: join(dir, 'state.json'), apiId: 'app-id', apiHash: 'app-hash',
+  };
+  const fake = async (url, options) => {
+    const address = new URL(url);
+    if (address.host === 'api.telegram.org') {
+      const [, token, method] = address.pathname.split('/');
+      const body = JSON.parse(options.body);
+      calls.push([token, method]);
+      if (method === 'sendMessage') messages.push(body);
+      return Response.json({ ok: true, result: method === 'getManagedBotToken' ? body.user_id + ':token' : true });
+    }
+    if (address.pathname === '/oauth/token') {
+      const { code, code_verifier: verifier } = Object.fromEntries(options.body);
+      assert.equal(createHash('sha256').update(verifier).digest('base64url'), challenges.get(code));
+      return Response.json({ access_token: code });
+    }
+    const token = options.headers.Authorization.split(' ')[1];
+    if (address.pathname === '/oauth/me') return Response.json({ sub: 'identity-' + token });
+    const { query, variables: params } = JSON.parse(options.body);
+    let data;
+    if (query.includes('me { workspaces')) data = { me: { workspaces: [{ id: 'workspace-' + token }] } };
+    else if (query.includes('workspace(workspaceId:')) {
+      assert.equal(params.id, 'workspace-' + token);
+      data = { workspace: { projects: { edges: [] } } };
+    } else if (query.includes('projectCreate(')) {
+      assert.equal(params.input.workspaceId, 'workspace-' + token);
+      data = { projectCreate: { id: 'project-' + token } };
+    } else if (query.includes('project(id:')) {
+      assert.equal(params.id, 'project-' + token);
+      data = { project: { environments: { edges: [{ node: { id: 'env-' + token, name: 'production' } }] } } };
+    } else if (query.includes('serviceCreate(')) {
+      assert.equal(params.input.projectId, 'project-' + token);
+      data = { serviceCreate: { id: 'service-' + token } };
+    } else if (query.includes('volumeCreate(')) {
+      volumes.push(params.input);
+      data = { volumeCreate: { id: 'volume-' + token } };
+    } else if (query.includes('serviceInstanceUpdate(')) data = { serviceInstanceUpdate: true };
+    else if (query.includes('variableCollectionUpsert(')) {
+      variables.push(params.input);
+      data = { variableCollectionUpsert: true };
+    } else if (query.includes('serviceInstance(')) data = { serviceInstance: { latestDeployment: { status: 'SUCCESS' } } };
+    else throw new Error('Unexpected request');
+    return Response.json({ data });
+  };
+  const { server } = await createFactory(settings, fake);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const root = 'http://127.0.0.1:' + server.address().port;
+  const hook = (body, secret) => fetch(root + '/mgr/hook', {
+    method: 'POST', headers: { 'x-telegram-bot-api-secret-token': secret }, body: JSON.stringify(body),
+  });
+  const created = (id) => ({ managed_bot: { user: { id }, bot: { id: id + 100, username: 'Student' + id + 'Bot' } } });
+  assert.equal((await hook(created(1), 'wrong')).status, 403);
+  await Promise.all([hook(created(1), settings.secret), hook(created(2), settings.secret)]);
+
+  const callbacks = await Promise.all([1, 2].map(async (id) => {
+    const message = messages.find(({ chat_id }) => chat_id === id);
+    const path = new URL(message.reply_markup.inline_keyboard[0][0].url).pathname;
+    const start = await fetch(root + path, { redirect: 'manual' });
+    const params = new URL(start.headers.get('location')).searchParams;
+    challenges.set(String(id), params.get('code_challenge'));
+    return root + '/callback?' + new URLSearchParams({ state: params.get('state'), code: id });
+  }));
+  const accepted = await Promise.all(callbacks.reverse().map((url) => fetch(url)));
+  assert.deepEqual(accepted.map(({ status }) => status), [202, 202]);
+  assert.equal((await fetch(callbacks[0])).status, 400);
+  for (let i = 0; i < 100 && messages.length < 4; i++) await delay(10);
+  assert.equal(messages.length, 4);
+  for (const id of [1, 2]) {
+    const target = variables.find(({ projectId }) => projectId === 'project-' + id);
+    assert.equal(target.variables.BOT_TOKEN, id + 100 + ':token');
+    assert.equal(target.variables.OWNER_CHAT_ID, String(id));
+    assert.equal(volumes.find(({ projectId }) => projectId === 'project-' + id).mountPath, '/data');
+    assert.ok(calls.some(([token, method]) => token === 'bot' + (id + 100) + ':token' && method === 'logOut'));
+  }
+  const saved = await readFile(settings.file, 'utf8');
+  const { bots } = JSON.parse(saved);
+  assert.ok(bots['101'].ready && bots['102'].ready);
+  assert.doesNotMatch(saved, /:token|app-hash|access_token/);
+});
