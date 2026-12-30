@@ -29,7 +29,10 @@ test('parallel sign-ins provision only their own managed bots and volumes', asyn
       const body = JSON.parse(options.body);
       calls.push([token, method]);
       if (method === 'sendMessage') messages.push(body);
-      return Response.json({ ok: true, result: method === 'getManagedBotToken' ? body.user_id + ':token' : true });
+      let result = true;
+      if (method === 'getManagedBotToken') result = body.user_id + ':token';
+      if (method === 'getWebhookInfo') result = { url: token === 'bot102:token' ? 'https://previous.example/hook' : '' };
+      return Response.json({ ok: true, result });
     }
     if (address.pathname === '/oauth/token') {
       const { code, code_verifier: verifier } = Object.fromEntries(options.body);
@@ -108,6 +111,7 @@ test('parallel sign-ins provision only their own managed bots and volumes', asyn
     assert.equal(volumes.find(({ projectId }) => projectId === 'project-' + id).mountPath, '/data');
     assert.ok(calls.some(([token, method]) => token === 'bot' + (id + 100) + ':token' && method === 'logOut'));
   }
+  assert.deepEqual(calls.filter(([, method]) => method === 'deleteWebhook'), [['bot102:token', 'deleteWebhook']]);
   const saved = await readFile(settings.file, 'utf8');
   const { bots } = JSON.parse(saved);
   assert.ok(bots['101'].ready && bots['102'].ready);
@@ -178,4 +182,73 @@ test('the invited owner can continue setup of a previously registered staging bo
   const saved = JSON.parse(await readFile(file, 'utf8'));
   assert.equal(saved.stagingBotId, 201);
   assert.equal(messages[0].reply_markup.inline_keyboard[0][0].text, 'Connect Railway');
+});
+
+test('an approved pilot token rotation runs at most once', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'factory-rotate-test-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const file = join(dir, 'state.json');
+  await writeFile(file, JSON.stringify({
+    stagingBotId: 201, bots: { 201: { botId: 201, userId: 1, username: 'PreviousTestBot' } },
+  }));
+  const calls = [];
+  const app = await createFactory({
+    managerToken: 'test-manager', base: 'https://factory.example', secret: 'test-secret',
+    stagingBotUsername: 'previoustestbot', pilotRotationApproval: 'approved-once', file,
+  }, async (url, options) => {
+    calls.push(url);
+    if (url.endsWith('/getManagedBotToken')) return Response.json({ ok: true, result: '201:old' });
+    if (url.includes('201:old/getMe')) return Response.json({ ok: false, error_code: 401, description: 'Unauthorized' }, { status: 401 });
+    if (url.endsWith('/replaceManagedBotToken')) {
+      assert.equal(JSON.parse(options.body).user_id, 201);
+      return Response.json({ ok: true, result: '201:new' });
+    }
+    if (url.includes('201:new/getMe')) return Response.json({ ok: true, result: { id: 201 } });
+    throw new Error('Unexpected request');
+  });
+  await app.rotatePilotToken();
+  await app.rotatePilotToken();
+  assert.equal(calls.filter((url) => url.endsWith('/replaceManagedBotToken')).length, 1);
+  assert.doesNotMatch(await readFile(file, 'utf8'), /201:(new|old)/);
+});
+
+test('a healthy replacement inherits the existing pilot Railway resources', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'factory-replace-test-'));
+  const file = join(dir, 'state.json');
+  await writeFile(file, JSON.stringify({
+    stagingOwnerId: 1, stagingBotId: 201, bots: {
+      201: { botId: 201, userId: 1, username: 'OldTestBot', lastRotationApproval: 'used',
+        projectId: 'student-project', serviceId: 'student-service', volumeId: 'student-volume',
+        workspaceId: 'student-workspace', railwaySub: 'student-account' },
+    },
+  }));
+  const messages = [];
+  const { server } = await createFactory({
+    managerToken: 'test-manager', managerUsername: 'ManagerTestBot', base: 'https://factory.example',
+    secret: 'test-secret', stagingInvite: 'invite', file, allowPilotReplacement: true,
+  }, async (url, options) => {
+    const payload = JSON.parse(options.body);
+    if (url.endsWith('/getManagedBotToken')) return Response.json({ ok: true, result: payload.user_id + ':token' });
+    if (url.endsWith('/getMe')) return Response.json({ ok: true, result: { id: 202 } });
+    assert.ok(url.endsWith('/sendMessage'));
+    messages.push(payload);
+    return Response.json({ ok: true, result: true });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  const hook = (body) => fetch('http://127.0.0.1:' + server.address().port + '/mgr/hook', {
+    method: 'POST', headers: { 'x-telegram-bot-api-secret-token': 'test-secret' }, body: JSON.stringify(body),
+  });
+  await hook({ message: { from: { id: 1 }, chat: { id: 1, type: 'private' }, text: '/start replace_pilot' } });
+  await hook({ managed_bot: { user: { id: 1 }, bot: { id: 202, username: 'ReplacementBot' } } });
+  const saved = JSON.parse(await readFile(file, 'utf8'));
+  assert.equal(saved.stagingBotId, 202);
+  assert.equal(saved.stagingReplacementRequested, false);
+  for (const key of ['projectId', 'serviceId', 'volumeId', 'workspaceId', 'railwaySub']) {
+    assert.equal(saved.bots[202][key], saved.bots[201][key]);
+  }
+  assert.deepEqual(messages.map((message) => message.reply_markup.inline_keyboard[0][0].text), ['Create my bot', 'Connect Railway']);
 });

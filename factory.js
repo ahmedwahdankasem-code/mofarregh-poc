@@ -1,7 +1,9 @@
 const http = require('node:http');
+const { spawn } = require('node:child_process');
 const { createHash, createHmac, randomBytes, timingSafeEqual } = require('node:crypto');
-const { mkdir, readFile, rename, writeFile } = require('node:fs/promises');
-const { dirname } = require('node:path');
+const { mkdir, mkdtemp, readFile, rename, rm, writeFile } = require('node:fs/promises');
+const { dirname, join } = require('node:path');
+const { tmpdir } = require('node:os');
 const { setTimeout: delay } = require('node:timers/promises');
 
 const railway = 'https://backboard.railway.com';
@@ -46,6 +48,10 @@ function config(env) {
     allowedWorkspace: env.FACTORY_ALLOWED_WORKSPACE_ID,
     stagingInvite: env.FACTORY_STAGING_INVITE,
     stagingBotUsername: env.FACTORY_STAGING_BOT_USERNAME?.toLowerCase(),
+    pilotDiagnostics: env.FACTORY_PILOT_DIAGNOSTICS === '1',
+    pilotLocalProbe: env.FACTORY_PILOT_LOCAL_PROBE === '1',
+    pilotRotationApproval: env.FACTORY_PILOT_ROTATION_APPROVAL,
+    allowPilotReplacement: env.FACTORY_ALLOW_PILOT_REPLACEMENT === '1',
     file: env.FACTORY_DATA_FILE || '/data/factory.json',
   };
 }
@@ -96,7 +102,13 @@ async function createFactory(settings, fetchImpl = fetch) {
     }
     if (!response.ok || body.ok === false || body.errors?.length || body.error) {
       const error = new Error(step + ' failed');
-      error.status = response.status;
+      error.status = Number(body.error_code) || response.status;
+      if (url.startsWith(telegram + '/')) {
+        error.description = String(body.description || '')
+          .replace(/https?:\/\/\S+/gi, '[URL]')
+          .replace(/\b\d{5,}:[A-Za-z0-9_-]+/g, '[token]').slice(0, 250);
+        error.retryAfter = Number(body.parameters?.retry_after) || 0;
+      }
       throw error;
     }
     return body;
@@ -109,6 +121,91 @@ async function createFactory(settings, fetchImpl = fetch) {
       body: JSON.stringify(payload),
     }, 'Telegram ' + method);
     return result.result;
+  }
+
+  async function switchToLocalApi(token) {
+    const webhook = await tg('getWebhookInfo', {}, token);
+    if (webhook?.url) await tg('deleteWebhook', { drop_pending_updates: false }, token);
+    await tg('logOut', {}, token);
+  }
+
+  async function pilotDiagnostics() {
+    const record = database.bots[database.stagingBotId];
+    if (!record || !settings.stagingBotUsername || record.username.toLowerCase() !== settings.stagingBotUsername ||
+        record.localApi || record.ready) return;
+    const token = await tg('getManagedBotToken', { user_id: record.botId });
+    if (typeof token !== 'string' || !token.startsWith(record.botId + ':')) throw new Error('Unexpected pilot bot token');
+    console.log('Pilot Telegram bot ID', record.botId);
+    for (const method of ['getMe', 'getWebhookInfo']) {
+      try {
+        const result = await tg(method, {}, token);
+        console.log('Pilot Telegram', method, 'ok', method === 'getWebhookInfo' ? { hasWebhook: !!result?.url } : '');
+      } catch (error) {
+        console.error('Pilot Telegram', method, error.status || '', error.description || error.message);
+      }
+    }
+    if (settings.pilotLocalProbe) await probePilotLocally(record, token);
+  }
+
+  async function probePilotLocally(record, token) {
+    const dir = await mkdtemp(join(tmpdir(), 'mofarregh-pilot-'));
+    const server = spawn('telegram-bot-api', [
+      '--local', '--http-ip-address=127.0.0.1', '--http-port=18081', '--dir=' + dir,
+    ], {
+      env: { PATH: process.env.PATH, TELEGRAM_API_ID: settings.apiId, TELEGRAM_API_HASH: settings.apiHash },
+      stdio: 'ignore',
+    });
+    let failed = false;
+    server.once('error', () => { failed = true; });
+    const done = new Promise((resolve) => server.once('close', resolve));
+    const base = 'http://127.0.0.1:18081';
+    try {
+      for (let attempt = 0; attempt < 12 && !failed; attempt++) {
+        const response = await fetch(base + '/', { signal: AbortSignal.timeout(1200) }).catch(() => null);
+        if (response) {
+          const result = await fetch(base + '/bot' + token + '/getMe', {
+            method: 'POST', signal: AbortSignal.timeout(20_000),
+          }).then((result) => result.json());
+          console.log('Pilot Telegram local getMe', result.error_code || (result.result?.id === record.botId ? 200 : 0),
+            result.ok ? '' : String(result.description || '').replace(/https?:\/\/\S+/gi, '[URL]').slice(0, 150));
+          if (result.result?.id === record.botId) {
+            await fetch(base + '/bot' + token + '/logOut', { method: 'POST', signal: AbortSignal.timeout(10_000) });
+          }
+          return;
+        }
+        await delay(500);
+      }
+      throw new Error('Local Telegram probe could not start');
+    } finally {
+      server.kill();
+      await done;
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+
+  async function rotatePilotToken() {
+    const record = database.bots[database.stagingBotId];
+    const approval = settings.pilotRotationApproval;
+    if (!approval || !record || record.ready || record.configurationSubmitted ||
+        record.username.toLowerCase() !== settings.stagingBotUsername) {
+      throw new Error('Rotation is available only for the selected, unconfigured pilot bot');
+    }
+    if (record.lastRotationApproval === approval) return;
+    const current = await tg('getManagedBotToken', { user_id: record.botId });
+    if (typeof current !== 'string' || !current.startsWith(record.botId + ':')) throw new Error('Unexpected pilot bot token');
+    try {
+      await tg('getMe', {}, current);
+      throw new Error('Telegram already accepts the pilot bot token');
+    } catch (error) {
+      if (error.status !== 401) throw error;
+    }
+    record.lastRotationApproval = approval;
+    await save();
+    const replacement = await tg('replaceManagedBotToken', { user_id: record.botId });
+    if (typeof replacement !== 'string' || !replacement.startsWith(record.botId + ':')) throw new Error('Unexpected replacement token');
+    const bot = await tg('getMe', {}, replacement);
+    if (bot.id !== record.botId) throw new Error('Replacement token belongs to another bot');
+    console.log('Pilot token rotation verified for', record.username);
   }
 
   async function gql(token, operation, query, variables) {
@@ -152,23 +249,64 @@ async function createFactory(settings, fetchImpl = fetch) {
     });
   }
 
+  async function sendCreateButton(chatId) {
+    await tg('sendMessage', {
+      chat_id: chatId,
+      text: 'Create your personal transcription bot. Once it is ready, forward a recording and get a Word file.',
+      reply_markup: { inline_keyboard: [[{
+        text: 'Create my bot',
+        url: `https://t.me/newbot/${settings.managerUsername}/Mofarregh${randomBytes(4).toString('hex')}Bot?name=Mofarregh`,
+      }]] },
+    });
+  }
+
+  async function getBotToken(botId) {
+    const token = await tg('getManagedBotToken', { user_id: botId });
+    if (typeof token !== 'string' || !token.startsWith(botId + ':')) throw new Error('Telegram returned an unexpected bot');
+    return token;
+  }
+
   async function update(payload) {
     const managed = payload.managed_bot;
     const message = payload.message;
     const bot = managed?.bot || message?.managed_bot_created?.bot;
     const owner = managed?.user || message?.from;
     if (bot && Number.isSafeInteger(bot.id) && Number.isSafeInteger(owner?.id) && /^[a-zA-Z0-9_]+bot$/i.test(bot.username)) {
+      const previous = database.bots[database.stagingBotId];
+      const replacing = settings.allowPilotReplacement && database.stagingReplacementRequested &&
+        previous && previous.botId !== bot.id && !previous.ready && !previous.configurationSubmitted;
       if (settings.stagingInvite && (database.stagingOwnerId !== owner.id ||
-          (database.stagingBotId && database.stagingBotId !== bot.id))) return;
+          (database.stagingBotId && database.stagingBotId !== bot.id && !replacing))) return;
+      if (database.stagingReplacementRequested && previous?.botId === bot.id) return;
       let record = database.bots[bot.id];
       if (record && record.userId !== owner.id) return;
       if (record && Date.now() - record.lastLinkAt < 5000) return;
       if (!record) {
+        if (replacing) {
+          try {
+            const token = await getBotToken(bot.id);
+            await tg('getMe', {}, token);
+          } catch (error) {
+            console.error('Replacement bot verification failed', error.status || '', error.description || error.message);
+            await tg('sendMessage', {
+              chat_id: owner.id,
+              text: 'Telegram has not activated this replacement bot token. No extra Railway project was created.',
+            });
+            return;
+          }
+          if (!database.stagingReplacementRequested || database.stagingBotId !== previous.botId) return;
+        }
         record = { botId: bot.id, userId: owner.id, username: bot.username, projectName: 'mofarregh-' + randomBytes(8).toString('hex') };
+        if (replacing) {
+          for (const key of ['railwaySub', 'workspaceId', 'projectName', 'projectId', 'serviceId', 'volumeId', 'creatingVolume']) {
+            if (previous[key] !== undefined) record[key] = previous[key];
+          }
+        }
         database.bots[bot.id] = record;
       }
       if (settings.stagingInvite) {
         database.stagingBotId = bot.id;
+        if (replacing) database.stagingReplacementRequested = false;
         await save();
       }
       await sendLink(record);
@@ -186,17 +324,18 @@ async function createFactory(settings, fetchImpl = fetch) {
       if (existing) database.stagingBotId = existing.botId;
       await save();
     }
+    const stagedBot = database.bots[database.stagingBotId];
+    if (settings.allowPilotReplacement && message.from?.id === database.stagingOwnerId &&
+        message.text.trim().split(/\s+/)[1] === 'replace_pilot' && stagedBot &&
+        !stagedBot.configurationSubmitted && !stagedBot.ready && stagedBot.lastRotationApproval) {
+      database.stagingReplacementRequested = true;
+      await save();
+    }
+    if (settings.stagingInvite && database.stagingReplacementRequested) return sendCreateButton(message.chat.id);
     const pending = Object.values(database.bots).reverse().find((record) =>
       record.userId === message.from?.id && (!settings.stagingInvite || record.botId === database.stagingBotId));
     if (pending) return sendLink(pending);
-    await tg('sendMessage', {
-      chat_id: message.chat.id,
-      text: 'Create your personal transcription bot. Once it is ready, forward a recording and get a Word file.',
-      reply_markup: { inline_keyboard: [[{
-        text: 'Create my bot',
-        url: `https://t.me/newbot/${settings.managerUsername}/Mofarregh${randomBytes(4).toString('hex')}Bot?name=Mofarregh`,
-      }]] },
-    });
+    await sendCreateButton(message.chat.id);
   }
 
   async function provision(record, token) {
@@ -214,6 +353,11 @@ async function createFactory(settings, fetchImpl = fetch) {
     }
     if (record.railwaySub && (record.railwaySub !== identity.sub || record.workspaceId !== workspaceId)) {
       throw new Error('Reconnect the Railway account and workspace originally linked to this bot.');
+    }
+    let botToken;
+    if (!record.configurationSubmitted) {
+      botToken = await getBotToken(record.botId);
+      if (!record.localApi) await tg('getMe', {}, botToken);
     }
     record.railwaySub = identity.sub;
     record.workspaceId = workspaceId;
@@ -266,11 +410,8 @@ async function createFactory(settings, fetchImpl = fetch) {
         serviceInstanceUpdate(serviceId: $serviceId, environmentId: $environmentId, input: $input)
       }`, { serviceId, environmentId, input: { healthcheckPath: '/health' } });
       if (serviceInstanceUpdate === false) throw new Error('Railway did not apply the health check');
-      const botToken = await tg('getManagedBotToken', { user_id: record.botId });
-      if (typeof botToken !== 'string' || !botToken.startsWith(record.botId + ':')) throw new Error('Telegram returned an unexpected bot');
       if (!record.localApi) {
-        await tg('deleteWebhook', { drop_pending_updates: false }, botToken);
-        await tg('logOut', {}, botToken);
+        await switchToLocalApi(botToken);
         record.localApi = true;
         await save();
       }
@@ -350,7 +491,7 @@ async function createFactory(settings, fetchImpl = fetch) {
       const state = issue(sessions, { botId: ticket.botId, verifier });
       const params = new URLSearchParams({
         client_id: settings.clientId, redirect_uri: callback, response_type: 'code',
-        scope: 'openid email profile workspace:member', state, prompt: 'consent',
+        scope: 'openid email profile workspace:member', state,
         code_challenge: hash(verifier), code_challenge_method: 'S256',
       });
       res.writeHead(302, { Location: railway + '/oauth/auth?' + params });
@@ -383,7 +524,7 @@ async function createFactory(settings, fetchImpl = fetch) {
         await provision(record, oauth.access_token);
         await sendLink(record);
       } catch (error) {
-        console.error('Provisioning:', error.message);
+        console.error('Provisioning:', error.message, error.status || '', error.description || '');
         await tg('sendMessage', { chat_id: record.userId, text: error.message + '\nOpen the manager and press Start to continue.' }).catch(() => {});
       } finally {
         provisioning.delete(record.botId);
@@ -405,6 +546,8 @@ async function createFactory(settings, fetchImpl = fetch) {
 
   return {
     registerWebhook,
+    pilotDiagnostics,
+    rotatePilotToken,
     server: http.createServer((req, res) => {
       route(req, res).catch((error) => {
         console.error('Factory request:', error.message);
@@ -418,13 +561,20 @@ module.exports = { config, createFactory };
 
 if (require.main === module) {
   Promise.resolve().then(async () => {
-    const app = await createFactory(config(process.env));
+    const settings = config(process.env);
+    const app = await createFactory(settings);
     if (process.argv.includes('--register-webhook')) {
       await app.registerWebhook();
       console.log('Registered manager webhook');
       return;
     }
     app.server.listen(Number(process.env.PORT) || 8080);
+    if (settings.pilotRotationApproval || settings.pilotDiagnostics) {
+      Promise.resolve()
+        .then(() => settings.pilotRotationApproval && app.rotatePilotToken())
+        .then(() => settings.pilotDiagnostics && app.pilotDiagnostics())
+        .catch((error) => console.error('Pilot diagnostic:', error.message, error.status || '', error.description || ''));
+    }
   }).catch((error) => {
     console.error(error.message);
     process.exitCode = 1;
