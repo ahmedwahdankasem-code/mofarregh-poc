@@ -703,6 +703,10 @@ const server = http.createServer(async (req, res) => {
       return send(200, { templates: q.ok ? q.data : q.body, me: q2.ok ? q2.data : q2.body });
     }
 
+    // Liveness probe for the host's healthcheck (Railway GETs /health and needs a 2xx).
+    // It must answer before login, so it never depends on Railway auth state.
+    if (url.pathname === '/health') return send(200, { ok: true, uptimeSec: Math.round(process.uptime()) });
+
     if (url.pathname === '/log') return send(200, state.log);
 
     // One-shot private file hand-off, used to move a test recording from this
