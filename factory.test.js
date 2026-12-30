@@ -1,6 +1,6 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
-const { mkdtemp, readFile, rm } = require('node:fs/promises');
+const { mkdtemp, readFile, rm, writeFile } = require('node:fs/promises');
 const { tmpdir } = require('node:os');
 const { join } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
@@ -14,9 +14,12 @@ test('parallel sign-ins provision only their own managed bots and volumes', asyn
   const variables = [];
   const volumes = [];
   const calls = [];
+  const uploads = [];
+  const buildArchive = join(dir, 'student.tar.gz');
+  await writeFile(buildArchive, Buffer.from([0x1f, 0x8b]));
   const settings = {
     managerToken: 'manager', base: 'https://factory.example', secret: 'test-secret',
-    clientId: 'client', clientSecret: 'private', botImage: 'registry.example/student',
+    clientId: 'client', clientSecret: 'private', buildArchive,
     blockedWorkspace: 'operator', file: join(dir, 'state.json'), apiId: 'app-id', apiHash: 'app-hash',
   };
   const fake = async (url, options) => {
@@ -35,6 +38,13 @@ test('parallel sign-ins provision only their own managed bots and volumes', asyn
     }
     const token = options.headers.Authorization.split(' ')[1];
     if (address.pathname === '/oauth/me') return Response.json({ sub: 'identity-' + token });
+    if (address.pathname.endsWith('/up')) {
+      assert.equal(address.pathname, '/project/project-' + token + '/environment/env-' + token + '/up');
+      assert.equal(address.searchParams.get('serviceId'), 'service-' + token);
+      assert.equal(options.headers['Content-Type'], 'application/gzip');
+      uploads.push(token);
+      return Response.json({ deploymentId: 'deployment-' + token });
+    }
     const { query, variables: params } = JSON.parse(options.body);
     let data;
     if (query.includes('me { workspaces')) data = { me: { workspaces: [{ id: 'workspace-' + token }] } };
@@ -49,6 +59,7 @@ test('parallel sign-ins provision only their own managed bots and volumes', asyn
       data = { project: { environments: { edges: [{ node: { id: 'env-' + token, name: 'production' } }] } } };
     } else if (query.includes('serviceCreate(')) {
       assert.equal(params.input.projectId, 'project-' + token);
+      assert.equal(params.input.source, undefined);
       data = { serviceCreate: { id: 'service-' + token } };
     } else if (query.includes('volumeCreate(')) {
       volumes.push(params.input);
@@ -88,10 +99,12 @@ test('parallel sign-ins provision only their own managed bots and volumes', asyn
   assert.equal((await fetch(callbacks[0])).status, 400);
   for (let i = 0; i < 100 && messages.length < 4; i++) await delay(10);
   assert.equal(messages.length, 4);
+  assert.deepEqual(uploads.sort(), ['1', '2']);
   for (const id of [1, 2]) {
     const target = variables.find(({ projectId }) => projectId === 'project-' + id);
     assert.equal(target.variables.BOT_TOKEN, id + 100 + ':token');
     assert.equal(target.variables.OWNER_CHAT_ID, String(id));
+    assert.equal(target.skipDeploys, true);
     assert.equal(volumes.find(({ projectId }) => projectId === 'project-' + id).mountPath, '/data');
     assert.ok(calls.some(([token, method]) => token === 'bot' + (id + 100) + ':token' && method === 'logOut'));
   }

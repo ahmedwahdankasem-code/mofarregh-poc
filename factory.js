@@ -20,7 +20,6 @@ function config(env) {
     base: env.BASE_URL || (env.RAILWAY_PUBLIC_DOMAIN && 'https://' + env.RAILWAY_PUBLIC_DOMAIN),
     clientId: env.RAILWAY_CLIENT_ID,
     clientSecret: env.RAILWAY_CLIENT_SECRET,
-    botImage: env.STUDENT_BOT_IMAGE,
     apiId: env.STUDENT_TELEGRAM_API_ID,
     apiHash: env.STUDENT_TELEGRAM_API_HASH,
     blockedWorkspace: env.FACTORY_OWNER_WORKSPACE_ID,
@@ -30,14 +29,19 @@ function config(env) {
   if (!/^[A-Za-z0-9_-]{32,256}$/.test(settings.secret) || !/^[a-zA-Z0-9_]+bot$/i.test(settings.managerUsername)) {
     throw new Error('Invalid manager username or webhook secret');
   }
-  if (!/@sha256:[a-f0-9]{64}$/.test(settings.botImage)) {
+  const buildArchive = env.STUDENT_BUILD_ARCHIVE;
+  const botImage = env.STUDENT_BOT_IMAGE;
+  if (Boolean(buildArchive) === Boolean(botImage)) {
+    throw new Error('Configure either STUDENT_BUILD_ARCHIVE or STUDENT_BOT_IMAGE');
+  }
+  if (botImage && !/@sha256:[a-f0-9]{64}$/.test(botImage)) {
     throw new Error('STUDENT_BOT_IMAGE must use an immutable image digest');
   }
   const origin = new URL(settings.base);
   if (origin.protocol !== 'https:' || origin.pathname !== '/' || origin.search || origin.hash || origin.username || origin.password) {
     throw new Error('Factory base URL must be an HTTPS origin');
   }
-  return { ...settings, base: origin.origin, file: env.FACTORY_DATA_FILE || '/data/factory.json' };
+  return { ...settings, buildArchive, botImage, base: origin.origin, file: env.FACTORY_DATA_FILE || '/data/factory.json' };
 }
 
 function equal(a, b) {
@@ -58,6 +62,8 @@ async function createFactory(settings, fetchImpl = fetch) {
   const provisioning = new Set();
   let writing = Promise.resolve();
   const callback = settings.base + '/callback';
+  const archive = settings.buildArchive && await readFile(settings.buildArchive);
+  if (archive && (archive[0] !== 0x1f || archive[1] !== 0x8b)) throw new Error('Student build archive is not gzip');
 
   function save() {
     const snapshot = JSON.stringify(database);
@@ -69,11 +75,11 @@ async function createFactory(settings, fetchImpl = fetch) {
     return writing;
   }
 
-  async function json(url, options, step) {
+  async function json(url, options, step, timeout = 20_000) {
     let response;
     let body;
     try {
-      response = await fetchImpl(url, { ...options, signal: AbortSignal.timeout(20_000) });
+      response = await fetchImpl(url, { ...options, signal: AbortSignal.timeout(timeout) });
       body = await response.json();
     } catch {
       throw new Error(step + ' did not respond');
@@ -208,7 +214,7 @@ async function createFactory(settings, fetchImpl = fetch) {
     const service = nodes(project.services).find(({ name }) => name === serviceName)
       || (await gql(token, 'create service', `mutation($input: ServiceCreateInput!) {
         serviceCreate(input: $input) { id }
-      }`, { input: { name: serviceName, projectId, source: { image: settings.botImage } } })).serviceCreate;
+      }`, { input: { name: serviceName, projectId, ...(archive ? {} : { source: { image: settings.botImage } }) } })).serviceCreate;
     const serviceId = service.id;
     const target = { projectId, environmentId, serviceId };
     record.serviceId = serviceId;
@@ -243,7 +249,7 @@ async function createFactory(settings, fetchImpl = fetch) {
         .update(purpose + ':' + record.botId).digest('base64url');
       const result = await gql(token, 'configure service', `mutation($input: VariableCollectionUpsertInput!) {
         variableCollectionUpsert(input: $input)
-      }`, { input: { ...target, variables: {
+      }`, { input: { ...target, ...(archive ? { skipDeploys: true } : {}), variables: {
         BOT_TOKEN: botToken,
         BOT_SECRET: tenantSecret('storage'),
         RELAY_SECRET: tenantSecret('relay'),
@@ -256,7 +262,20 @@ async function createFactory(settings, fetchImpl = fetch) {
       await save();
     }
 
-    for (let attempt = 0; attempt < 24; attempt++) {
+    if (archive && !record.sourceUploaded) {
+      // railway up sends a gzipped archive directly to the selected service.
+      const upload = new URL(`${railway}/project/${encodeURIComponent(projectId)}/environment/${encodeURIComponent(environmentId)}/up`);
+      upload.searchParams.set('serviceId', serviceId);
+      await json(upload, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/gzip', Authorization: 'Bearer ' + token },
+        body: archive,
+      }, 'Railway upload student build', 60_000);
+      record.sourceUploaded = true;
+      await save();
+    }
+
+    for (let attempt = 0; attempt < 48; attempt++) {
       const { serviceInstance } = await gql(token, 'deployment status', `query($serviceId: String!, $environmentId: String!) {
         serviceInstance(serviceId: $serviceId, environmentId: $environmentId) { latestDeployment { status } }
       }`, { serviceId, environmentId });

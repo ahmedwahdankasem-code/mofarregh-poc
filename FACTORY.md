@@ -12,13 +12,16 @@ experimental Telegram manager and a Railway OAuth app with the staging URL's
 | `BASE_URL` | Public HTTPS origin of the staging service |
 | `RAILWAY_CLIENT_ID`, `RAILWAY_CLIENT_SECRET` | Railway OAuth application |
 | `FACTORY_OWNER_WORKSPACE_ID` | Operator workspace excluded from student provisioning |
-| `STUDENT_BOT_IMAGE` | Immutable student-runtime image digest, built with `Dockerfile.factory` and accessible to the selected Railway workspace |
+| `STUDENT_BUILD_ARCHIVE` | Recommended. Path to the private student runtime tarball created by the student-bot CI job |
+| `STUDENT_BOT_IMAGE` | Alternative to the tarball. Immutable student-runtime image digest accessible to the selected Railway workspace |
 | `STUDENT_TELEGRAM_API_ID`, `STUDENT_TELEGRAM_API_HASH` | Telegram application credentials dedicated to student runtime provisioning |
 
 The student controls the runtime, including its environment and image. Use an
-application ID and hash intended for redistribution to these runtimes. Image
-distribution needs an explicit access choice. Publishing the image publicly also
-makes the bundled bot code accessible.
+application ID and hash intended for distribution to these runtimes. The build
+archive is sent directly to Railway under the student's authorization. Store it
+with the factory's private deployment files. Keep it out of the manager's public
+GitHub repository. Publishing an image publicly also makes the bundled bot code
+accessible.
 
 Once the staging server is healthy, run `npm run start:factory -- --register-webhook`
 with the same environment. This moves the experimental manager webhook to staging.
