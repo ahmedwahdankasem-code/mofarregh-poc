@@ -53,6 +53,7 @@ function config(env) {
     pilotRotationApproval: env.FACTORY_PILOT_ROTATION_APPROVAL,
     allowPilotReplacement: env.FACTORY_ALLOW_PILOT_REPLACEMENT === '1',
     pilotResumeBotId: Number(env.FACTORY_PILOT_RESUME_BOT_ID) || null,
+    pilotUpgrade: env.FACTORY_PILOT_UPGRADE === '1',
     file: env.FACTORY_DATA_FILE || '/data/factory.json',
   };
 }
@@ -78,6 +79,7 @@ async function createFactory(settings, fetchImpl = fetch) {
   const callback = settings.base + '/callback';
   const archive = settings.buildArchive && await readFile(settings.buildArchive);
   if (archive && (archive[0] !== 0x1f || archive[1] !== 0x8b)) throw new Error('Student build archive is not gzip');
+  const releaseId = archive && hash(archive);
   if (settings.stagingBotUsername) {
     const registered = Object.values(database.bots).some(({ username }) => username.toLowerCase() === settings.stagingBotUsername);
     console.log('Requested staging bot in factory storage:', registered ? 'yes' : 'no');
@@ -259,6 +261,23 @@ async function createFactory(settings, fetchImpl = fetch) {
     });
   }
 
+  function pilotUpgradeRecord() {
+    const record = database.bots[database.stagingBotId];
+    return settings.pilotUpgrade && archive && record?.ready &&
+      record.botId === settings.pilotResumeBotId && record.runtimeRelease !== releaseId ? record : null;
+  }
+
+  async function sendPilotUpgrade() {
+    const record = pilotUpgradeRecord();
+    if (!record) return;
+    const ticket = issue(tickets, { botId: record.botId, upgrade: true });
+    await tg('sendMessage', {
+      chat_id: record.userId,
+      text: 'تحديث التنسيق جاهز. افتح الزرار بحساب Railway بتاع البوت عشان أنشره على نفس الخدمة.',
+      reply_markup: { inline_keyboard: [[{ text: 'تحديث التنسيق', url: settings.base + '/connect/' + ticket }]] },
+    });
+  }
+
   async function sendCreateButton(chatId) {
     await tg('sendMessage', {
       chat_id: chatId,
@@ -347,6 +366,9 @@ async function createFactory(settings, fetchImpl = fetch) {
       await save();
     }
     if (settings.stagingInvite && database.stagingReplacementRequested) return sendCreateButton(message.chat.id);
+    if (pilotUpgradeRecord()?.userId === message.from?.id && message.text.trim().split(/\s+/)[1] === 'upgrade_pilot') {
+      return sendPilotUpgrade();
+    }
     const pending = Object.values(database.bots).reverse().find((record) =>
       record.userId === message.from?.id && (!settings.stagingInvite || record.botId === database.stagingBotId));
     if (pending) return sendLink(pending);
@@ -356,15 +378,20 @@ async function createFactory(settings, fetchImpl = fetch) {
   async function resumePilotReplacement() {
     const botId = settings.pilotResumeBotId;
     const ownerId = database.stagingOwnerId;
-    if (!settings.allowPilotReplacement || !database.stagingReplacementRequested ||
-        !Number.isSafeInteger(botId) || !Number.isSafeInteger(ownerId)) return;
+    if (!settings.allowPilotReplacement || !Number.isSafeInteger(botId) || !Number.isSafeInteger(ownerId)) return;
+    if (database.stagingBotId === botId && database.bots[botId]?.ready) {
+      const { projectId, serviceId, workspaceId } = database.bots[botId];
+      console.log('Pilot student deployment ready:', JSON.stringify({ botId, projectId, serviceId, workspaceId }));
+      return;
+    }
+    if (!database.stagingReplacementRequested) return;
     const bot = await tg('getChat', { chat_id: botId });
     if (bot.id !== botId || !bot.username) throw new Error('Could not resolve the approved replacement bot');
     await update({ managed_bot: { bot, user: { id: ownerId } } });
     console.log('Pilot replacement linked:', database.stagingBotId === botId);
   }
 
-  async function provision(record, token) {
+  async function authorizedWorkspace(token) {
     const identity = await json(railway + '/oauth/me', {
       headers: { Authorization: 'Bearer ' + token },
     }, 'Railway account');
@@ -377,6 +404,62 @@ async function createFactory(settings, fetchImpl = fetch) {
     if (settings.allowedWorkspace && workspaceId !== settings.allowedWorkspace) {
       throw new Error('This factory is limited to the approved staging workspace.');
     }
+    return { identity, workspaceId };
+  }
+
+  async function uploadBuild(token, projectId, environmentId, serviceId) {
+    // railway up sends a gzipped archive directly to the selected service.
+    const upload = new URL(`${railway}/project/${encodeURIComponent(projectId)}/environment/${encodeURIComponent(environmentId)}/up`);
+    upload.searchParams.set('serviceId', serviceId);
+    return json(upload, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/gzip', Authorization: 'Bearer ' + token },
+      body: archive,
+    }, 'Railway upload student build', 60_000);
+  }
+
+  async function upgradePilot(record, token) {
+    const { identity, workspaceId } = await authorizedWorkspace(token);
+    if (record.railwaySub !== identity.sub || record.workspaceId !== workspaceId || !record.projectId || !record.serviceId) {
+      throw new Error('Reconnect the Railway account and workspace originally linked to this bot.');
+    }
+    if (record.pendingRelease?.releaseId !== releaseId) {
+      const { project } = await gql(token, 'project resources', `query($id: String!) {
+        project(id: $id) {
+          environments { edges { node { id name } } }
+          services { edges { node { id name } } }
+        }
+      }`, { id: record.projectId });
+      const environmentId = nodes(project.environments).find(({ name }) => name === 'production')?.id;
+      if (!environmentId || !nodes(project.services).some(({ id }) => id === record.serviceId)) {
+        throw new Error('Railway could not find the existing bot service');
+      }
+      const deployment = await uploadBuild(token, record.projectId, environmentId, record.serviceId);
+      if (!deployment.deploymentId) throw new Error('Railway did not return an update deployment');
+      record.pendingRelease = { releaseId, deploymentId: deployment.deploymentId };
+      await save();
+    }
+    for (let attempt = 0; attempt < 48; attempt++) {
+      const { deployment } = await gql(token, 'update status', `query($id: String!) { deployment(id: $id) { status } }`,
+        { id: record.pendingRelease.deploymentId });
+      if (deployment?.status === 'SUCCESS') {
+        record.runtimeRelease = releaseId;
+        delete record.pendingRelease;
+        await save();
+        return;
+      }
+      if (['FAILED', 'CRASHED', 'REMOVED'].includes(deployment?.status)) {
+        delete record.pendingRelease;
+        await save();
+        throw new Error('Railway could not start the formatting update');
+      }
+      await delay(5000);
+    }
+    throw new Error('Railway is still preparing the update. Use the same update flow later to check its status.');
+  }
+
+  async function provision(record, token) {
+    const { identity, workspaceId } = await authorizedWorkspace(token);
     if (record.railwaySub && (record.railwaySub !== identity.sub || record.workspaceId !== workspaceId)) {
       throw new Error('Reconnect the Railway account and workspace originally linked to this bot.');
     }
@@ -459,14 +542,7 @@ async function createFactory(settings, fetchImpl = fetch) {
     }
 
     if (archive && !record.sourceUploaded) {
-      // railway up sends a gzipped archive directly to the selected service.
-      const upload = new URL(`${railway}/project/${encodeURIComponent(projectId)}/environment/${encodeURIComponent(environmentId)}/up`);
-      upload.searchParams.set('serviceId', serviceId);
-      await json(upload, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/gzip', Authorization: 'Bearer ' + token },
-        body: archive,
-      }, 'Railway upload student build', 60_000);
+      await uploadBuild(token, projectId, environmentId, serviceId);
       record.sourceUploaded = true;
       await save();
     }
@@ -477,6 +553,7 @@ async function createFactory(settings, fetchImpl = fetch) {
       }`, { serviceId, environmentId });
       if (serviceInstance?.latestDeployment?.status === 'SUCCESS') {
         record.ready = true;
+        if (releaseId) record.runtimeRelease = releaseId;
         await save();
         return;
       }
@@ -515,7 +592,7 @@ async function createFactory(settings, fetchImpl = fetch) {
       const ticket = currentEntry(tickets, ticketKey);
       if (!ticket) return send(res, 400, 'Open the manager and press Start for a new sign-in link.');
       const verifier = random();
-      const state = issue(sessions, { botId: ticket.botId, verifier, ticketKey });
+      const state = issue(sessions, { botId: ticket.botId, verifier, ticketKey, upgrade: ticket.upgrade });
       const params = new URLSearchParams({
         client_id: settings.clientId, redirect_uri: callback, response_type: 'code',
         scope: 'openid email profile workspace:member', state,
@@ -534,11 +611,12 @@ async function createFactory(settings, fetchImpl = fetch) {
       if (session.codeHash) {
         if (session.codeHash !== hash(code)) return send(res, 400, 'This sign-in response has already been used.');
         if (session.failed) return send(res, 409, 'Setup needs attention. Check the manager in Telegram for the next step.');
-        if (database.bots[session.botId]?.ready) return send(res, 200, 'Your bot is ready. Go back to Telegram to open it.');
+        if (session.done) return send(res, 200, 'Your bot is ready. Go back to Telegram to open it.');
         return send(res, 202, 'Your approval was received. Setup is in progress. Check Telegram for the result.');
       }
       const record = database.bots[session.botId];
-      if (!record || record.ready || provisioning.has(record.botId) ||
+      const eligible = record && (session.upgrade ? pilotUpgradeRecord() === record : !record.ready);
+      if (!eligible || provisioning.has(record.botId) ||
           (settings.stagingInvite && database.stagingBotId !== record.botId)) {
         return send(res, 409, 'Open the manager to check your bot.');
       }
@@ -556,8 +634,18 @@ async function createFactory(settings, fetchImpl = fetch) {
         }, 'Railway sign-in');
         if (!oauth.access_token) throw new Error('Railway did not return an access token');
         tickets.delete(session.ticketKey);
-        await provision(record, oauth.access_token);
-        await sendLink(record);
+        if (session.upgrade) {
+          await upgradePilot(record, oauth.access_token);
+          session.done = true;
+          await tg('sendMessage', {
+            chat_id: record.userId, text: 'تحديث التنسيق اشتغل. افتح بوتك وابعت /reformat عشان ينسّق آخر تفريغ محفوظ من غير رفع التسجيل.',
+            reply_markup: { inline_keyboard: [[{ text: 'افتح بوتك', url: 'https://t.me/' + record.username }]] },
+          });
+        } else {
+          await provision(record, oauth.access_token);
+          session.done = true;
+          await sendLink(record);
+        }
       } catch (error) {
         session.failed = true;
         console.error('Provisioning:', error.message, error.status || '', error.description || '');
@@ -585,6 +673,7 @@ async function createFactory(settings, fetchImpl = fetch) {
     pilotDiagnostics,
     rotatePilotToken,
     resumePilotReplacement,
+    sendPilotUpgrade,
     server: http.createServer((req, res) => {
       route(req, res).catch((error) => {
         console.error('Factory request:', error.message);
@@ -606,11 +695,12 @@ if (require.main === module) {
       return;
     }
     app.server.listen(Number(process.env.PORT) || 8080);
-    if (settings.pilotRotationApproval || settings.pilotDiagnostics || settings.pilotResumeBotId) {
+    if (settings.pilotRotationApproval || settings.pilotDiagnostics || settings.pilotResumeBotId || settings.pilotUpgrade) {
       Promise.resolve()
         .then(() => settings.pilotRotationApproval && app.rotatePilotToken())
         .then(() => settings.pilotDiagnostics && app.pilotDiagnostics())
         .then(() => settings.pilotResumeBotId && app.resumePilotReplacement())
+        .then(() => settings.pilotUpgrade && app.sendPilotUpgrade())
         .catch((error) => console.error('Pilot diagnostic:', error.message, error.status || '', error.description || ''));
     }
   }).catch((error) => {

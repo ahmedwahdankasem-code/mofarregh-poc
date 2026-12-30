@@ -260,3 +260,63 @@ test('a healthy replacement inherits the existing pilot Railway resources', asyn
   }
   assert.deepEqual(messages.map((message) => message.reply_markup.inline_keyboard[0][0].text), ['Create my bot', 'Connect Railway']);
 });
+
+test('the pilot upgrade uploads only to the previously authorized student service', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'factory-upgrade-test-'));
+  const file = join(dir, 'state.json');
+  const buildArchive = join(dir, 'student.tar.gz');
+  await writeFile(buildArchive, Buffer.from([0x1f, 0x8b, 1]));
+  await writeFile(file, JSON.stringify({ stagingOwnerId: 1, stagingBotId: 201, bots: {
+    201: { botId: 201, userId: 1, username: 'StudentBot', workspaceId: 'workspace',
+      railwaySub: 'account', projectId: 'project', serviceId: 'service', ready: true },
+  } }));
+  const messages = [];
+  const actions = [];
+  const { server, sendPilotUpgrade } = await createFactory({
+    managerToken: 'manager', base: 'https://factory.example', secret: 'test',
+    stagingInvite: 'invite', pilotUpgrade: true, pilotResumeBotId: 201,
+    clientId: 'client', clientSecret: 'private', blockedWorkspace: 'operator', file, buildArchive,
+  }, async (url, options) => {
+    const path = new URL(url).pathname;
+    if (path === '/botmanager/sendMessage') {
+      messages.push(JSON.parse(options.body));
+      return Response.json({ ok: true, result: true });
+    }
+    if (path === '/oauth/token') return Response.json({ access_token: 'student' });
+    if (path === '/oauth/me') return Response.json({ sub: 'account' });
+    if (path.endsWith('/up')) {
+      assert.equal(path, '/project/project/environment/prod/up');
+      assert.equal(new URL(url).searchParams.get('serviceId'), 'service');
+      assert.equal(options.headers.Authorization, 'Bearer student');
+      actions.push('upload');
+      return Response.json({ deploymentId: 'upgrade-id' });
+    }
+    const { query, variables } = JSON.parse(options.body);
+    if (query.includes('me { workspaces')) return Response.json({ data: { me: { workspaces: [{ id: 'workspace' }] } } });
+    if (query.includes('project(id:')) {
+      assert.equal(variables.id, 'project');
+      return Response.json({ data: { project: {
+        environments: { edges: [{ node: { id: 'prod', name: 'production' } }] },
+        services: { edges: [{ node: { id: 'service' } }] },
+      } } });
+    }
+    assert.match(query, /deployment\(id:/);
+    assert.equal(variables.id, 'upgrade-id');
+    return Response.json({ data: { deployment: { status: 'SUCCESS' } } });
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(dir, { recursive: true, force: true });
+  });
+  await sendPilotUpgrade();
+  const root = 'http://127.0.0.1:' + server.address().port;
+  const link = new URL(messages[0].reply_markup.inline_keyboard[0][0].url);
+  const signIn = await fetch(root + link.pathname, { redirect: 'manual' });
+  const state = new URL(signIn.headers.get('location')).searchParams.get('state');
+  assert.equal((await fetch(root + '/callback?' + new URLSearchParams({ code: 'approved', state }))).status, 202);
+  for (let i = 0; i < 100 && messages.length < 2; i++) await delay(10);
+  assert.deepEqual(actions, ['upload']);
+  assert.match(messages[1].text, /\/reformat/);
+  assert.ok(JSON.parse(await readFile(file, 'utf8')).bots[201].runtimeRelease);
+});
