@@ -227,10 +227,10 @@ async function createFactory(settings, fetchImpl = fetch) {
     return result.data;
   }
 
-  function take(map, key) {
+  function currentEntry(map, key) {
     const entry = map.get(key);
-    map.delete(key);
     if (entry?.expiresAt > Date.now()) return entry;
+    map.delete(key);
   }
 
   function issue(map, information) {
@@ -511,10 +511,11 @@ async function createFactory(settings, fetchImpl = fetch) {
     }
     const link = /^\/connect\/([A-Za-z0-9_-]{43})$/.exec(url.pathname);
     if (req.method === 'GET' && link) {
-      const ticket = take(tickets, hash(link[1]));
+      const ticketKey = hash(link[1]);
+      const ticket = currentEntry(tickets, ticketKey);
       if (!ticket) return send(res, 400, 'Open the manager and press Start for a new sign-in link.');
       const verifier = random();
-      const state = issue(sessions, { botId: ticket.botId, verifier });
+      const state = issue(sessions, { botId: ticket.botId, verifier, ticketKey });
       const params = new URLSearchParams({
         client_id: settings.clientId, redirect_uri: callback, response_type: 'code',
         scope: 'openid email profile workspace:member', state,
@@ -524,17 +525,24 @@ async function createFactory(settings, fetchImpl = fetch) {
       return res.end();
     }
     if (req.method === 'GET' && url.pathname === '/callback') {
-      const session = take(sessions, hash(url.searchParams.get('state') || ''));
+      const session = currentEntry(sessions, hash(url.searchParams.get('state') || ''));
       const issuer = url.searchParams.get('iss');
       const code = url.searchParams.get('code');
       if (!session || (issuer && issuer !== railway) || !code) {
         return send(res, 400, 'Sign-in did not complete. Open the manager again to retry.');
+      }
+      if (session.codeHash) {
+        if (session.codeHash !== hash(code)) return send(res, 400, 'This sign-in response has already been used.');
+        if (session.failed) return send(res, 409, 'Setup needs attention. Check the manager in Telegram for the next step.');
+        if (database.bots[session.botId]?.ready) return send(res, 200, 'Your bot is ready. Go back to Telegram to open it.');
+        return send(res, 202, 'Your approval was received. Setup is in progress. Check Telegram for the result.');
       }
       const record = database.bots[session.botId];
       if (!record || record.ready || provisioning.has(record.botId) ||
           (settings.stagingInvite && database.stagingBotId !== record.botId)) {
         return send(res, 409, 'Open the manager to check your bot.');
       }
+      session.codeHash = hash(code);
       provisioning.add(record.botId);
       send(res, 202, 'Setting up your bot. Go back to Telegram for the result.');
       try {
@@ -547,9 +555,11 @@ async function createFactory(settings, fetchImpl = fetch) {
           body: new URLSearchParams({ grant_type: 'authorization_code', code, redirect_uri: callback, code_verifier: session.verifier }),
         }, 'Railway sign-in');
         if (!oauth.access_token) throw new Error('Railway did not return an access token');
+        tickets.delete(session.ticketKey);
         await provision(record, oauth.access_token);
         await sendLink(record);
       } catch (error) {
+        session.failed = true;
         console.error('Provisioning:', error.message, error.status || '', error.description || '');
         await tg('sendMessage', { chat_id: record.userId, text: error.message + '\nOpen the manager and press Start to continue.' }).catch(() => {});
       } finally {
